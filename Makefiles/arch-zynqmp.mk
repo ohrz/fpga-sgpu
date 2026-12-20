@@ -21,9 +21,9 @@ UBOOT_ENV				?= CROSS_COMPILE=aarch64-linux-gnu- ARCH=aarch64
 BOOT_CMD_NAME			?= booti
 BOOT_KERNEL_FILES		?= Image:Image_kernel Image:Image
 ROOTFS_ARCH				?= arm64
-# driver and scenes (FLOW=sgpu): 32-bit programs, the arm64 kernel runs them (CONFIG_COMPAT). CPU options of the compiler
-SGPU_CROSS_COMPILE		?= arm-linux-gnueabihf-
-SGPU_ARM_CPU			?= -mcpu=cortex-a53 -mfpu=neon-fp-armv8 -mfloat-abi=hard
+# driver and scenes (FLOW=sgpu): CPU options of the compiler
+SGPU_CROSS_COMPILE		?= aarch64-linux-gnu-
+SGPU_ARM_CPU			?= -mcpu=cortex-a53
 
 # every architecture: derived from the kernel settings of the profile
 BOOT_KERNEL_DTB			?= $(KERNEL_DTB)

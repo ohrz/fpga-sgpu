@@ -1,6 +1,7 @@
-# Measured values: Zybo Z7-20
+# Measured values
 
-All values are from the board: 1920 × 1080 at 60 Hz, core clock 150 MHz, 2,250 core clocks for each line.
+All values are from the boards, at 1920 × 1080 and 60 Hz. The sections up to "How to get 60 fps" are for the Zybo Z7-20: core clock
+150 MHz, 2,250 core clocks for each line. The last section is for the ZCU106.
 
 ## Bitstream
 
@@ -77,3 +78,42 @@ values above 0 is not a complete picture.
   operation or a special blend factor (7 lights are possible), `GL_POINTS`, and a `glViewport`
   for a part of the picture.
 - A triangle has one alpha value. For a glow, use `GL_ONE`, `GL_ONE` and put the fall-off into the color.
+
+## ZCU106
+
+The RTL and the options are the same as on the Zybo Z7-20. The core clock is 333 MHz, the limit of the memory ports of the
+processor. A line has 4,933 core clocks (pixel clock 148.5 MHz). The processor is a Cortex-A53 at 1.2 GHz.
+
+| Resource | Used | Device XCZU7EV-2 |
+|---|---:|---:|
+| LUT | 38,409 | 230,400 |
+| FF | 39,306 | 460,800 |
+| BRAM36 | 119.5 | 312 |
+| URAM | 4 | 96 |
+| DSP | 208 | 1,728 |
+
+The timing is met: worst slack +0.028 ns, hold +0.010 ns, pulse width +0.002 ns. A build from this repository gave the
+same file as the tested one, bit for bit (MD5 of `zcu106_sgpu.bit.bin`: `16623f5ce448b5733f0502465ef8c730`).
+
+The show scenes voxel, clock, space and crystal run at 60 fps, and no line was lost. The benchmark scenes, 12 s each:
+
+| Scene | fps Zybo | fps ZCU106 | CPU time Zybo | CPU time ZCU106 | `FILL_ABORT` ZCU106 | `DROP` ZCU106 |
+|---|---:|---:|---:|---:|---:|---:|
+| forest 1 | 60.0 | 60.0 | 3.8 ms | 1.5 ms | 0 | 0 |
+| forest 2 | 60.0 | 60.0 | 15.1 ms | 6.0 ms | 0 | 214,885 |
+| forest 3 | 22.1 | 53.1 | 45.2 ms | 18.6 ms | 0 | 464,971 |
+| lights 1 | 60.0 | 60.0 | 1.3 ms | 0.5 ms | 0 | 0 |
+| lights 2 | 60.0 | 60.0 | 3.9 ms | 1.4 ms | 0 | 0 |
+| lights 3 | 44.1 | 60.0 | 10.6 ms | 3.7 ms | 0 | 0 |
+| blend 1 | 60.0 | 60.0 | 3.4 ms | 1.0 ms | 0 | 0 |
+| blend 2 | 60.0 | 60.0 | 11.2 ms | 3.1 ms | 30,825 | 0 |
+| blend 3 | 26.8 | 60.0 | 37.4 ms | 10.7 ms | 50,704 | 525,419 |
+| features 1 | 59.9 | 60.0 | 15.0 ms | 5.2 ms | 0 | 0 |
+| features 2 | 43.3 | 60.0 | 23.1 ms | 8.3 ms | 0 | 0 |
+| features 3 | 17.7 | 31.4 | 39.0 ms | 13.5 ms | 33,801 | 0 |
+
+The limit of 2,048 active objects does not depend on the clock. Thus forest 2, forest 3 and blend 3 have `DROP` on this board
+too.
+
+These values are from a Linux system that loaded the bitstream while it was in operation. Not tested: the start from the SD
+card, other monitors than one capture device, other video modes, and operation for many hours.

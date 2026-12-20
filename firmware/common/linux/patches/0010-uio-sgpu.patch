@@ -1,0 +1,27 @@
+uio: option for the driver of the SGPU
+
+FLOW=kernel make patch copies the driver (firmware/common/linux/sgpu-uio/sgpu_uio.c) to drivers/uio.
+
+diff --git a/drivers/uio/Kconfig b/drivers/uio/Kconfig
+--- a/drivers/uio/Kconfig
++++ b/drivers/uio/Kconfig
+@@ -188,4 +188,11 @@
+ 	    opae-sdk/tools/libopaeuio/
+ 
+ 	  If you compile this as a module, it will be called uio_dfl.
++
++config UIO_SGPU
++	tristate "SGPU with list memory from CMA"
++	depends on OF && HAS_IOMEM && HAS_DMA
++	help
++	  UIO device of the Simple GPU (fpga-sgpu): map 0 has the registers,
++	  map 1 the list memory from the DMA API.
+ endif
+diff --git a/drivers/uio/Makefile b/drivers/uio/Makefile
+--- a/drivers/uio/Makefile
++++ b/drivers/uio/Makefile
+@@ -15,3 +15,4 @@
+ obj-$(CONFIG_UIO_HV_GENERIC)	+= uio_hv_generic.o
+ obj-$(CONFIG_UIO_XILINX_AI_ENGINE) += uio_xilinx_ai_engine.o
+ obj-$(CONFIG_UIO_DFL)	+= uio_dfl.o
++obj-$(CONFIG_UIO_SGPU)	+= sgpu_uio.o

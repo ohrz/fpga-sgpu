@@ -7,7 +7,7 @@
 # Created    : 2026-11-29
 # Description: Build of sgpuGL, its tests and the OpenGL scenes.
 #
-#   sw/build.sh [host|arm] [target ...]
+#   sw/build.sh [host|arm|arm64] [target ...]
 #     targets: lib xf (sgpu_xf_check, sgpu_xf_vec, sgpu_xf_hwvec)
 #              gl (sgpugl_check, sgpugl_gears_ref, sgpugl_xf_check)
 #              gltest (the OpenGL scenes with sgpuGL), gltest_mesa (the same scenes with the
@@ -15,10 +15,10 @@
 #              check (host: sgpu_xf_check, mutations, sgpugl_check,
 #              sgpugl_xf_check -n 100, both also with the raster fields)
 #   Environment:
-#     OUT     output directory (default: sw/build-sgpugl/<host|arm>)
+#     OUT     output directory (default: sw/build-sgpugl/<host|arm|arm64>)
 #     CC      host compiler (default cc)
-#     G       ARM compiler (default: arm-linux-gnueabihf-gcc, from the Vitis installation)
-#     ARM_CPU CPU options of the board (default: Cortex-A9 with NEON)
+#     G       ARM compiler (default: arm-linux-gnueabihf-gcc or aarch64-linux-gnu-gcc, from the Vitis installation)
+#     ARM_CPU CPU options of the board (default: Cortex-A9 with NEON, arm64: Cortex-A53)
 #     R       ARM sysroot (optional, default: the sysroot of the compiler)
 #     NO_HW=1 build without the sw back end (SGPUGL_NO_HW)
 #     NO_FLOAT=1 build without the float API (the scenes need it)
@@ -50,8 +50,14 @@ arm)
     CFL="-std=c11 -O3 $ARM_CPU -ffp-contract=off $WARN"
     LDL="-lm -lpthread"
     ;;
+arm64)
+    CCX=${G:-aarch64-linux-gnu-gcc}
+    [ -n "$R" ] && CCX="$CCX --sysroot=$R"
+    CFL="-std=c11 -O3 ${ARM_CPU:--mcpu=cortex-a53} -ffp-contract=off $WARN"
+    LDL="-lm -lpthread"
+    ;;
 *)
-    echo "usage: build.sh [host|arm] [lib|xf|gl|gltest|gltest_mesa|check|all ...]" >&2
+    echo "usage: build.sh [host|arm|arm64] [lib|xf|gl|gltest|gltest_mesa|check|all ...]" >&2
     exit 1
     ;;
 esac

@@ -477,8 +477,8 @@ static int sw_init(struct sgl_backend *b, unsigned *w, unsigned *h, uint32_t *ca
         struct sgpu_entry *e = (struct sgpu_entry *)(void *)(p->lmem + p->buf * p->buf_bytes);
         e[0] = sgpu_end();
         __sync_synchronize();
-#if defined(__arm__)
-        __asm__ volatile("dsb" ::: "memory");
+#if defined(__arm__) || defined(__aarch64__)
+        __asm__ volatile("dsb sy" ::: "memory");
 #endif
         uint32_t addr = (uint32_t)(p->m1_addr + p->buf * p->buf_bytes);
         uint32_t before = rd(p, R_SWAP_COUNT);
@@ -612,8 +612,8 @@ static void clip_service(struct sw_priv *p)
     }
     list[nu] = sgpu_end();
     __sync_synchronize();
-#if defined(__arm__)
-    __asm__ volatile("dsb" ::: "memory");
+#if defined(__arm__) || defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
 #endif
     uint32_t u = p->clip.u;
     sgpu_sort_start(p->regs, u, p->clip.dst, u, (uint32_t)(p->buf_units - 1));
@@ -1017,8 +1017,8 @@ static int sw_submit(struct sgl_backend *b, const struct sgl_frame *f, struct sg
         memcpy(dst, p->tmp, n * sizeof *dst);
     }
     __sync_synchronize();
-#if defined(__arm__)
-    __asm__ volatile("dsb" ::: "memory");
+#if defined(__arm__) || defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
 #endif
     uint32_t before = rd(p, R_SWAP_COUNT);
     if (job) {

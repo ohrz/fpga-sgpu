@@ -63,6 +63,7 @@ uint32_t sgl_prof_ticks(void)
 {
     if (!prof_init) {
         prof_init = 1;
+#if defined(__arm__)   /* only the Cortex-A9 has this timer */
         int fd = open("/dev/mem", O_RDONLY | O_SYNC);
         if (fd >= 0) {
             void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0xF8F00000);
@@ -70,6 +71,7 @@ uint32_t sgl_prof_ticks(void)
                 prof_gt = (volatile uint32_t *)((uint8_t *)m + 0x200);
             close(fd);
         }
+#endif
         if (prof_gt) {   /* the rate of the timer: 20 ms */
             double s0 = sgl_now();
             uint32_t t0 = prof_gt[0];

@@ -36,6 +36,7 @@ OpenGL ES 1.1 program ([source](firmware/common/sgpu/sw/gltests)), and the same 
 | Board | FPGA | Status |
 |---|---|---|
 | Digilent Zybo Z7-20 | XC7Z020-1 | 1080p60, core 150 MHz: 42,442 LUT, 139 BRAM36, 209 DSP. **The timing is not met** (worst slack −0.219 ns): tested on one board |
+| AMD ZCU106 | XCZU7EV-2 | 1080p60, core 333 MHz: 38,409 LUT, 119.5 BRAM36, 4 URAM, 208 DSP. The timing is met. The design is tested on one board, the SD card image is **not tested** |
 
 [PORTING.md](doc/PORTING.md) tells how to add a board.
 
@@ -47,7 +48,7 @@ Vivado 2025.2 on Ubuntu 24.04. The packages are in [BUILD.md](doc/BUILD.md).
     PLATFORM=zybo-z7-20 make image                                # bitstream, U-Boot, Linux, Ubuntu, SD card image
     PLATFORM=zybo-z7-20 FLOW=rootfs SDCARD=/dev/sdX make write    # erases the card
 
-The board starts the scenes at power-on. To run the tests without a board and without Vivado:
+For the ZCU106, use `PLATFORM=zcu106`. The board starts the scenes at power-on. To run the tests without a board and without Vivado:
 
     make test
 
@@ -58,7 +59,7 @@ The board starts the scenes at power-on. To run the tests without a board and wi
 | [BUILD.md](doc/BUILD.md) | packages, build steps, use of the board, tests |
 | [PORTING.md](doc/PORTING.md) | a new board |
 | [OPTIONS.md](doc/OPTIONS.md) | the generics of the core |
-| [PERFORMANCE.md](doc/PERFORMANCE.md) | area, timing, frame rates |
+| [PERFORMANCE.md](doc/PERFORMANCE.md) | area, timing, frame rates of the two boards |
 | [ARCHITECTURE.md](doc/ARCHITECTURE.md) | the hardware, the list format, the registers |
 | [GL_PROFILE.md](doc/GL_PROFILE.md) | the OpenGL ES profile and the driver |
 

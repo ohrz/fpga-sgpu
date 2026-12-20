@@ -28,7 +28,7 @@ help::
 	@echo '  boards: $(SUPPORTED_PLATFORMS)'
 
 build:
-	G=$(SGPU_CROSS_COMPILE)gcc ARM_CPU="$(SGPU_ARM_CPU)" OUT=$(abspath $(SGPU_OUT)) firmware/common/sgpu/sw/build.sh arm lib gltest
+	G=$(SGPU_CROSS_COMPILE)gcc ARM_CPU="$(SGPU_ARM_CPU)" OUT=$(abspath $(SGPU_OUT)) firmware/common/sgpu/sw/build.sh $(if $(filter arm64,$(KERNEL_ARCH)),arm64,arm) lib gltest
 
 package: build
 	rm -rf $(SGPU_ROOT)

@@ -31,10 +31,6 @@ APT::Install-Recommends "0";
 APT::Install-Suggests   "0";
 EOT
 
-# the OpenGL programs are 32-bit programs (SGPU_CROSS_COMPILE in Makefiles/arch-zynqmp.mk)
-if [ "$ROOTFS_ARCH" = arm64 ]; then
-    dpkg --add-architecture armhf
-fi
 apt-get update  -y
 apt-get upgrade -y
 
@@ -43,10 +39,6 @@ apt-get install -y \
     adduser systemd-sysv udev kmod dbus openssh-server sudo systemd-resolved systemd-timesyncd \
     dosfstools python3 \
     nano less iproute2 iputils-ping tzdata ca-certificates
-
-if [ "$ROOTFS_ARCH" = arm64 ]; then
-    apt-get install -y libc6:armhf
-fi
 
 #### More packages (ROOTFS_EXTRA_PACKAGES)
 if [ -n "${ROOTFS_EXTRA_PACKAGES:-}" ]; then

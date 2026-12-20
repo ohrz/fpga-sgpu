@@ -60,6 +60,19 @@ Design principles:
 | Pixel format | RGB888 video, overlay ARGB8888 premultiplied |
 | Channels | 1 |
 
+### 3.2 ZCU106
+
+| Parameter | Value |
+|---|---|
+| FPGA | XCZU7EV-2 (Zynq UltraScale+), 230400 LUT, 312 BRAM36, 96 URAM, 1728 DSP48E2 |
+| Processor, OS | 4 × Cortex-A53 (64-bit programs), Linux |
+| Video format | 1920×1080p60 (2200 × 1125 at 148.5 MHz), 1 pixel for each clock |
+| Core clock | 333 MHz: list path, geometry, fill. The register path has 100 MHz |
+| Video source | a black picture from `sgpu_axi_video`. There is no Linux display |
+| HDMI output | `zcu106_hdmi_tx`: TMDS through three GTH lanes, pixel clock from the Si5324. The FPGA configures the Si5324 and the DP159 through I2C |
+| List memory | 160 MiB of CMA from the driver `sgpu_uio` |
+| Memory ports | transform unit and list fetch on HP1, list sort on HP3, 64 bits. The device tree sets the port widths |
+
 The HDMI transmitter is not part of the portable core. The core gets a video stream and gives
 a video stream. The SGPU does not store the input video.
 

@@ -4,6 +4,7 @@
 #   2. links and pictures of the documents
 #   3. driver and C models on the PC
 #   4. VHDL test benches (NVC or GHDL)
+#   5. register table of the HDMI clock of the ZCU106, with NVC also its test bench
 set -u
 cd "$(dirname "$0")/../../.."
 fail=0
@@ -36,6 +37,18 @@ sys.exit(bad)
 PY
 }
 
+zcu106_hdmi() {
+    local t=$PWD/firmware/targets/zcu106 tmp
+    python3 "$t/scripts/si5324_regs.py" --selftest || return 1
+    command -v nvc > /dev/null || return 0
+    tmp=$(mktemp -d)
+    ( cd "$tmp" && nvc --std=2008 -a --relaxed "$t"/hdl/{i2c_bit_engine,zcu106_hdmi_ctl}.vhd "$t/tb/zcu106_hdmi_ctl_tb.vhd" \
+        -e zcu106_hdmi_ctl_tb && nvc --std=2008 -r zcu106_hdmi_ctl_tb )
+    local result=$?
+    rm -r "$tmp"
+    return $result
+}
+
 step "scripts and flows" scripts
 step "links of the documents" links
 step "driver and C models (2 minutes)" sh firmware/common/sgpu/sw/build.sh host check gltest
@@ -45,4 +58,5 @@ if [ -n "$sim" ]; then
 else
     echo "SKIP  VHDL test benches: install NVC or GHDL"
 fi
+step "HDMI clock of the ZCU106" zcu106_hdmi
 exit $fail

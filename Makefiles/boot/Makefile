@@ -32,7 +32,7 @@ help::
 	@echo ''
 	@echo '  PLATFORM=<board> FLOW=boot make <action>'
 	@echo '    copy    BOOT.bin, boot.scr, uEnv.txt, kernel and device tree in firmware/build/<board>/<version>/boot'
-	@echo '            (needs vivado build and xsa-export, uboot build, kernel build)'
+	@echo '            (needs vivado build, kernel build; Zynq-7000 also vivado xsa-export, uboot build)'
 	@echo '    clean   remove boot/ and fsbl/'
 	@echo '  boards: $(SUPPORTED_PLATFORMS)'
 
@@ -46,7 +46,7 @@ ifeq ($(BOOT_FIRMWARE),soc-prebuilt)
 	cp $(SOC_PREBUILT)/fsbl.elf $(BOOT_DIR)/fsbl/zynqmp_fsbl.elf
 	cp $(SOC_PREBUILT)/arm-trusted-firmware.elf $(BOOT_DIR)/firmware/bl31.elf
 	cp $(SOC_PREBUILT)/pmufw.elf $(BOOT_DIR)/firmware/
-	cp $(SOC_PREBUILT)/u-boot.elf $(BOOT_DIR)/uboot/
+	cp $(SOC_PREBUILT)/u-boot.elf $(SOC_PREBUILT)/cortexa53-linux.dtb $(BOOT_DIR)/uboot/
 else
 	@$(call need,$(BUILD)/u-boot-xlnx/u-boot.elf,FLOW=uboot make build)
 	cp $(BUILD)/fsbl/fsbl.elf $(BOOT_DIR)/fsbl/
@@ -54,7 +54,7 @@ else
 endif
 	cp $(BOOT_BIT) $(BOOT_DIR)/pl/
 	cp $(KERNEL_OUT)/$(BOOT_KERNEL) $(KERNEL_OUT)/$(BOOT_KERNEL_DTB) $(BOOT_DIR)/
-	sed -e 's|@TOPLEVEL@|$(BOOT_TOPLEVEL)|g' -e 's|@KERNEL_DTB@|$(BOOT_KERNEL_DTB)|g' $(BOOT_BIF) > $(BOOT_DIR)/boot.bif
+	sed -e 's|@TOPLEVEL@|$(BOOT_TOPLEVEL)|g' $(BOOT_BIF) > $(BOOT_DIR)/boot.bif
 	cd $(BOOT_DIR); bootgen -image boot.bif -arch $(PLATFORM_ARCH) -o BOOT.bin -w
 	sed -e 's|@BOOTCMD@|$(BOOT_CMD_NAME)|g' -e 's|@KERNEL@|$(BOOT_KERNEL)|g' -e 's|@DTB@|$(BOOT_KERNEL_DTB)|g'	\
 		firmware/common/files/boot.cmd > $(BOOT_DIR)/boot.cmd

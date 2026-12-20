@@ -1,7 +1,7 @@
 # Port to a new board
 
-A board is one directory, `firmware/targets/<board>/`. Nothing else in the repository knows the board. The Zybo Z7-20
-is the example.
+A board is one directory, `firmware/targets/<board>/`. Nothing else in the repository knows the board. The examples
+are the Zybo Z7-20 (Zynq-7000) and the ZCU106 (Zynq UltraScale+).
 
 | File | Content |
 |---|---|
@@ -38,6 +38,25 @@ sgpu@43c30000 {
 	interrupts = <0 34 4>;
 };
 ```
+
+On a 64-bit processor, use the driver `sgpu_uio` ([source](../firmware/common/linux/sgpu-uio/sgpu_uio.c)). It takes the list memory
+from CMA and gives the same two maps. The option `CONFIG_UIO_SGPU` puts it into the kernel. The kernel arguments must have
+`cma=256M`:
+
+```dts
+sgpu@a0000000 {
+	compatible = "konstantin,sgpu-uio";
+	reg = <0x0 0xa0000000 0x0 0x10000>;
+	interrupts = <0 89 4>;
+	konstantin,list-bytes = <0x0a000000>;
+};
+```
+
+A Zynq UltraScale+ also needs a node `xlnx,afi-fpga` with the widths of the PS-PL ports
+([example](../firmware/targets/zcu106/dts/zynqmp-zcu106-sgpu.dts)).
+
+A board without a frame buffer can use the wrapper `firmware/common/hdl/sgpu_axi_video.vhd`: it has AXI4 ports and a black
+picture as the source. `firmware/common/hdl/hdmi-tx` makes the HDMI symbols.
 
 ## Steps
 

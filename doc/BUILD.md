@@ -24,12 +24,16 @@ Ubuntu 24.04 (x86-64), about 10 GB of free disk space (without Vivado).
 | Step | Command (with `PLATFORM=<board>`) | Result in `firmware/build/<board>/` |
 |---|---|---|
 | 1 | `FLOW=vivado make setup`, `create`, `build`, `xsa-export` | `2025.2/hw/bins/<design>.bit`, `.bit.bin`, `.xsa` |
-| 2 | `FLOW=uboot make build` | `2025.2/u-boot-xlnx/u-boot.elf` |
+| 2 | `FLOW=uboot make build` (not for the ZCU106) | `2025.2/u-boot-xlnx/u-boot.elf` |
 | 3 | `FLOW=kernel make build` | `2025.2/kernel/`: kernel, device tree, packages |
 | 4 | `FLOW=sgpu make package` | `sgpu-rootfs.tgz`: driver, scenes, demo service |
 | 5 | `FLOW=boot make copy` | `2025.2/boot/`: `BOOT.bin` and the files of the FAT partition |
 | 6 | `FLOW=rootfs make build` | `ubuntu24.04-console-rootfs/` |
 | 7 | `FLOW=rootfs make image` | `fpga-sgpu-<board>.img` |
+
+For the ZCU106, use `PLATFORM=zcu106`. FSBL, PMU firmware, TF-A and U-Boot come from
+[soc-prebuilt-firmware](https://github.com/Xilinx/soc-prebuilt-firmware) of AMD, thus `xsa-export` and step 2 are not necessary.
+Set the boot mode switch SW6 to SD. The start from the SD card is not tested yet on this board.
 
 `FLOW=<flow> make help` shows the actions and the variables of a flow. `firmware/common/checkouts.txt` has the external
 sources.

@@ -87,4 +87,4 @@ The generics for the size and the video timing are in [ARCHITECTURE.md](ARCHITEC
 | Sort | + `G_HW_SORT` | transform, light, list |
 | Index | + `G_HW_INDEX` | transform, light, indexed list |
 | Transform | + `G_HW_XFORM` | GL state, descriptors, light set-up, clip |
-| Zybo Z7-20 | all options with the value "on" in the table | the same, and no fall back for fog, stencil, logic operation, color mask, blend factors and polygon offset |
+| Zybo Z7-20, ZCU106 | all options with the value "on" in the table | the same, and no fall back for fog, stencil, logic operation, color mask, blend factors and polygon offset |

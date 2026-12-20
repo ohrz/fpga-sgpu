@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * ZCU106 with the design zcu106_sgpu: the device tree of the kernel and the nodes of the PL.
+ *
+ * The bitstream is in BOOT.bin. The CMA area (cma= in uEnv.txt) has the list memory of the SGPU.
+ */
+#include "zynqmp-zcu106-revA.dts"
+
+/ {
+	model = "ZynqMP ZCU106 RevA, SGPU";
+
+	/*
+	 * Widths of the PS-PL ports. The index is 2 * port for RDCTRL and 2 * port + 1 for WRCTRL (port 2 = HP0 .. 5 = HP3),
+	 * 1 = 64 bits: HP1, HP2 and HP3. Entry 14 (FPD_SLCR afi_fs) = 0xa00: HPM0_FPD and HPM1_FPD with 128 bits.
+	 */
+	afi {
+		compatible = "xlnx,afi-fpga";
+		config-afi = <6 1>, <7 1>, <8 1>, <9 1>, <10 1>, <11 1>, <14 0xa00>;
+	};
+};
+
+&amba {
+	/* registers, pl_ps_irq0[0] = SPI 89, level high */
+	sgpu@a0000000 {
+		compatible = "konstantin,sgpu-uio";
+		reg = <0x0 0xa0000000 0x0 0x10000>;
+		interrupt-parent = <&gic>;
+		interrupts = <0 89 4>;
+		konstantin,list-bytes = <0x0a000000>;
+	};
+};

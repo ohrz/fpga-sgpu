@@ -44,6 +44,7 @@ $(KERNEL_DIR)/Makefile:
 
 patch: $(KERNEL_DIR)/Makefile
 	@$(call apply_patches_once,$(KERNEL_DIR),$(KERNEL_ALL_PATCHES))
+	cp firmware/common/linux/sgpu-uio/sgpu_uio.c $(KERNEL_DIR)/drivers/uio/
 	cp $(addprefix firmware/targets/$(PLATFORM)/,$(KERNEL_DTS_FILES)) $(KERNEL_BOOT)/dts/xilinx/
 
 build: patch
