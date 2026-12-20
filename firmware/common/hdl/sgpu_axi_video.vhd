@@ -30,7 +30,7 @@ use ieee.numeric_std.all;
 entity sgpu_axi_video is
   generic (
     -- The defaults are 1280x720p60. The project script of the board sets the format and the options
-    -- (vhdl-sgpu README.md sections 4.1 and 4.3). The timing values set the video timing of this block and the
+    -- (doc/OPTIONS.md). The timing values set the video timing of this block and the
     -- limits of the line buffers, the triangle setup and the sort.
     G_FILL_W    : positive := 4;      -- pixels of a fill word (8: twice the fill rate, 1080p60)
     G_MAX_ACTIVE : positive := 512;   -- objects on one line (line walker)

@@ -4,7 +4,7 @@
 PATH=/usr/local/bin:$PATH
 # boards with a program for the video output. It does nothing if the output is on already
 video() {
-    for program in hdmi-mode dp-live; do
+    for program in hdmi-mode dp-live adv7511; do
         if command -v $program > /dev/null; then $program start; return; fi
     done
 }

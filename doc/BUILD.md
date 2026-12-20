@@ -29,7 +29,7 @@ Ubuntu 24.04 (x86-64), about 10 GB of free disk space (without Vivado).
 | Step | Command (with `PLATFORM=<board>`) | Result in `firmware/build/<board>/` |
 |---|---|---|
 | 1 | `FLOW=vivado make setup`, `create`, `build`, `xsa-export` | `2025.2/hw/bins/<design>.bit`, `.bit.bin`, `.xsa` |
-| 2 | `FLOW=uboot make build` (Zybo only) | `2025.2/u-boot-xlnx/u-boot.elf` |
+| 2 | `FLOW=uboot make build` (Zybo and RK7100) | `2025.2/u-boot-xlnx/u-boot.elf` |
 | 3 | `FLOW=kernel make build` | `2025.2/kernel/`: kernel, device tree, packages |
 | 4 | `FLOW=sgpu make package` | `sgpu-rootfs.tgz`: driver, scenes, demo service |
 | 5 | `FLOW=boot make copy` | `2025.2/boot/`: the files of the FAT partition |
@@ -52,6 +52,9 @@ tested yet on this board.
 - `constraints/kr260_sgpu_placement.xdc` and `kr260_sgpu_late.xdc` keep some slices empty, as in the tested bitstream. You can
   delete the `PROHIBIT` lines, but then the build gives a different bitstream.
 
+For the RK7100, use `PLATFORM=rk7100` with all steps. Set the board to the start from the SD card. The start from the SD card is not
+tested yet on this board. The fan operates at 50 %, without regulation.
+
 `FLOW=<flow> make help` shows the actions and the variables of a flow. `firmware/common/checkouts.txt` has the external
 sources.
 
@@ -66,7 +69,7 @@ The image with Ubuntu:
 - Log in on the serial console (115200 baud) or with SSH (DHCP): user `fpga`, password `fpga`. The user can use `sudo`.
   **Change the password before you connect the board to an open network**, or set `ROOTFS_PASSWORD` for the build.
 - For SSH as `root` with a key, copy the public key to the file `authorized_keys` on the FAT partition.
-- Start a scene: `sudo hdmi-mode start` (Zybo) or `sudo dp-live start` (KR260), then `sudo sgpu_gltest -m space -l 3 -i`. `sgpu_gltest -L` lists the scenes.
+- Start a scene: `sudo hdmi-mode start` (Zybo) or `sudo dp-live start` (KR260) or `sudo adv7511 start` (RK7100), then `sudo sgpu_gltest -m space -l 3 -i`. `sgpu_gltest -L` lists the scenes.
 
 ## Tests
 

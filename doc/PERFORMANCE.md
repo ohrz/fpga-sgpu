@@ -1,7 +1,7 @@
 # Measured values
 
 All values are from the boards, at 1920 × 1080 and 60 Hz. The sections up to "How to get 60 fps" are for the Zybo Z7-20: core clock
-150 MHz, 2,250 core clocks for each line. The last sections are for the ZCU106 and the KR260.
+150 MHz, 2,250 core clocks for each line. The last sections are for the other boards.
 
 ## Bitstream
 
@@ -153,3 +153,41 @@ The show scenes voxel, clock, space, crystal and race run at 60 fps, and no line
 These values are from a Linux system that loaded the bitstream while it was in operation, with an active DisplayPort to HDMI
 adapter and a capture device. Not tested: the start from the SD card, a DisplayPort monitor, a different KR260, and operation
 for many hours.
+
+## RK7100
+
+The RTL and the options are the same as on the other boards. The core clock is 240 MHz: 250 MHz does not meet the timing (worst
+slack −0.164 ns, the DSP cascades of the transform unit). A line has 3,556 core clocks. The processor is a Cortex-A9 as on the
+Zybo, with 800 MHz in place of 667 MHz.
+
+| Resource | Used | Device XC7Z100-2 |
+|---|---:|---:|
+| LUT | 37,471 | 277,400 |
+| FF | 38,122 | 554,800 |
+| BRAM36 | 134 | 755 |
+| DSP | 208 | 2,020 |
+
+The timing is met: worst slack +0.077 ns, hold +0.036 ns. A build from this repository gave the same file
+as the tested one, bit for bit (MD5 of `rk7100_sgpu.bit.bin`: `c373198e70db1b495c3e6e56dac44901`).
+
+The show scenes voxel, clock, space, crystal and race run at 59.5 to 59.9 fps, and no line was lost. The benchmark scenes:
+
+| Scene | fps Zybo | fps RK7100 | CPU time Zybo | CPU time RK7100 | `FILL_ABORT` RK7100 | `DROP` RK7100 |
+|---|---:|---:|---:|---:|---:|---:|
+| forest 1 | 60.0 | 60.0 | 3.8 ms | 3.2 ms | 0 | 0 |
+| forest 2 | 60.0 | 60.0 | 15.1 ms | 12.3 ms | 0 | 213,926 |
+| forest 3 | 22.1 | 26.8 | 45.2 ms | 37.3 ms | 0 | 468,001 |
+| lights 1 | 60.0 | 60.0 | 1.3 ms | 1.0 ms | 0 | 0 |
+| lights 2 | 60.0 | 60.0 | 3.9 ms | 3.2 ms | 0 | 0 |
+| lights 3 | 44.1 | 60.0 | 10.6 ms | 8.7 ms | 0 | 0 |
+| blend 1 | 60.0 | 60.0 | 3.4 ms | 2.7 ms | 0 | 0 |
+| blend 2 | 60.0 | 60.0 | 11.2 ms | 9.3 ms | 41,400 | 0 |
+| blend 3 | 26.8 | 33.1 | 37.4 ms | 30.2 ms | 63,875 | 323,235 |
+| features 1 | 59.9 | 60.0 | 15.0 ms | 12.8 ms | 0 | 0 |
+| features 2 | 43.3 | 51.3 | 23.1 ms | 19.0 ms | 543 | 0 |
+| features 3 | 17.7 | 22.8 | 39.0 ms | 32.0 ms | 40,036 | 0 |
+
+The processor sets the limit in forest 3, blend 3 and features 2.
+
+These values are from a Linux system that loaded the bitstream while it was in operation, with a capture device. Not tested: the
+start from the SD card, a monitor, a DVI display, and operation for many hours.

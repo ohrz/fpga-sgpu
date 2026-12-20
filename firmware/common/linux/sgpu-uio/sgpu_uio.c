@@ -25,6 +25,7 @@
  *   konstantin,list-bytes = <0x0a000000>;      (optional, default 160 MiB; cma= must have this size)
  */
 #include <linux/dma-mapping.h>
+#include <linux/highmem.h>
 #include <linux/interrupt.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -33,6 +34,12 @@
 #include <linux/uio_driver.h>
 
 #define SGPU_LIST_BYTES	(160u << 20)
+
+/*
+ * A 32-bit kernel with CMA in the high memory (RK7100, 1 GiB) has no room for a kernel mapping of the list memory. The
+ * driver does not use this mapping, thus it goes without it there. The "cpu" address is then a struct page.
+ */
+#define SGPU_DMA_ATTRS	(IS_ENABLED(CONFIG_64BIT) ? 0 : DMA_ATTR_NO_KERNEL_MAPPING)
 
 struct sgpu_uio {
 	struct uio_info info;
@@ -82,9 +89,31 @@ static int sgpu_mmap(struct uio_info *info, struct vm_area_struct *vma)
 
 	vma->vm_pgoff = 0;
 	if (map == 1)
-		return dma_mmap_coherent(s->dev, vma, s->cpu, s->bus, s->bytes);
+		return dma_mmap_attrs(s->dev, vma, s->cpu, s->bus, s->bytes, SGPU_DMA_ATTRS);
 	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
 	return vm_iomap_memory(vma, info->mem[0].addr, info->mem[0].size);
+}
+
+/*
+ * Without a kernel mapping, the DMA API of arm does not clear the pages, and data of an earlier user can be in the
+ * caches. A later write back would then change the lists. Clear each page, write it back and invalidate it.
+ */
+static int sgpu_clean(struct sgpu_uio *s)
+{
+	struct page *page = s->cpu;
+	size_t i;
+
+	for (i = 0; i < s->bytes >> PAGE_SHIFT; i++, page++) {
+		dma_addr_t a;
+
+		clear_highpage(page);
+		a = dma_map_page(s->dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(s->dev, a))
+			return -EIO;
+		dma_unmap_page(s->dev, a, PAGE_SIZE, DMA_BIDIRECTIONAL);
+		cond_resched();
+	}
+	return 0;
 }
 
 static int sgpu_probe(struct platform_device *pdev)
@@ -112,9 +141,14 @@ static int sgpu_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return dev_err_probe(dev, ret, "no 32-bit DMA\n");
-	s->cpu = dmam_alloc_coherent(dev, s->bytes, &s->bus, GFP_KERNEL);
+	s->cpu = dmam_alloc_attrs(dev, s->bytes, &s->bus, GFP_KERNEL, SGPU_DMA_ATTRS);
 	if (!s->cpu)
 		return dev_err_probe(dev, -ENOMEM, "no %zu bytes of list memory (cma=)\n", s->bytes);
+	if (SGPU_DMA_ATTRS & DMA_ATTR_NO_KERNEL_MAPPING) {
+		ret = sgpu_clean(s);
+		if (ret)
+			return dev_err_probe(dev, ret, "list memory\n");
+	}
 
 	s->info.name = "sgpu";
 	s->info.version = "1";

@@ -86,6 +86,19 @@ Design principles:
 | List memory | 160 MiB of CMA from the driver `sgpu_uio` |
 | Memory ports | transform unit and list fetch on HP2, list sort on HP3, 64 bits. The device tree sets the port widths |
 
+### 3.4 RK7100
+
+| Parameter | Value |
+|---|---|
+| FPGA | XC7Z100-2 (Zynq-7000), 277400 LUT, 755 BRAM36, 2020 DSP48E1 |
+| Processor, OS | 2 × Cortex-A9 at 800 MHz (32-bit programs), Linux |
+| Video format | 1920×1080p60 (2200 × 1125 at 148.5 MHz), 1 pixel for each clock |
+| Core clock | 240 MHz. The register path has half of it |
+| Video source | a black picture from `sgpu_axi_video`. `sgpu_axi3_video` gives its memory ports AXI3 for the Zynq-7000 |
+| HDMI output | the ADV7511 of the board, 24-bit RGB. The program `adv7511` sets the chip through I2C |
+| List memory | 160 MiB of CMA from the driver `sgpu_uio` |
+| Memory ports | transform unit and list fetch on HP2, list sort on HP3, 64 bits |
+
 The video transmitter is not part of the portable core. The core gets a video stream and gives
 a video stream. The SGPU does not store the input video.
 
