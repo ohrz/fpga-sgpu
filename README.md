@@ -36,21 +36,27 @@ OpenGL ES 1.1 program ([source](firmware/common/sgpu/sw/gltests)), and the same 
 | Board | FPGA | Status |
 |---|---|---|
 | Digilent Zybo Z7-20 | XC7Z020-1 | 1080p60, core 150 MHz: 42,442 LUT, 139 BRAM36, 209 DSP. **The timing is not met** (worst slack −0.219 ns): tested on one board |
-| AMD ZCU106 | XCZU7EV-2 | 1080p60, core 333 MHz: 38,409 LUT, 119.5 BRAM36, 4 URAM, 208 DSP. The timing is met. The design is tested on one board, the SD card image is **not tested** |
-| AMD KR260 | XCK26-2LV | 1080p60 on the DisplayPort, core 275 MHz: 37,208 LUT, 119.5 BRAM36, 4 URAM, 208 DSP. The timing is met. The design is tested on one board, the SD card image is **not tested** |
-| RK7100 | XC7Z100-2 | 1080p60, core 240 MHz: 37,471 LUT, 134 BRAM36, 208 DSP. The timing is met. The design is tested on one board, the SD card image is **not tested** |
+| AMD ZCU106 | XCZU7EV-2 | 1080p60, core 333 MHz: 38,409 LUT, 119.5 BRAM36, 4 URAM, 208 DSP. The timing is met. Tested on one board |
+| AMD KR260 | XCK26-2LV | 1080p60 on the DisplayPort, core 275 MHz: 37,208 LUT, 119.5 BRAM36, 4 URAM, 208 DSP. The timing is met. Tested on one board |
+| RK7100 | XC7Z100-2 | 1080p60, core 240 MHz: 37,471 LUT, 134 BRAM36, 208 DSP. The timing is met. Tested on one board |
 
 [PORTING.md](doc/PORTING.md) tells how to add a board.
 
 ## Try it
 
-Download the SD card image of the Zybo Z7-20 from [Releases](https://github.com/ohrz/fpga-sgpu/releases) and write it to a card,
-for example with balenaEtcher or Raspberry Pi Imager. On Linux (this erases the card):
+Download the SD card image of your board from [Releases](https://github.com/ohrz/fpga-sgpu/releases) and write it to a card, for
+example with balenaEtcher or Raspberry Pi Imager. On Linux (this erases the card):
 
-    xz -dc fpga-sgpu-demo-zybo-z7-20.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync
+    xz -dc fpga-sgpu-demo-<board>.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync
 
-Set the jumper JP5 of the Zybo to SD, connect a 1080p60 display to the port HDMI TX and switch the board on. The scenes
-start after some seconds. The image has no network and no password, and it writes nothing to the card.
+| Board | Start from the SD card | 1080p60 display |
+|---|---|---|
+| Zybo Z7-20 | jumper JP5 to SD | HDMI TX |
+| ZCU106 | switch SW6 to SD | HDMI output |
+| KR260 | no switch. Remove all USB disks | DisplayPort monitor, or an **active** adapter to HDMI |
+| RK7100 | boot mode of the board to SD | HDMI output |
+
+The scenes start after some seconds. The image has no network and no password, and it writes nothing to the card.
 
 ## Build
 

@@ -115,8 +115,9 @@ The show scenes voxel, clock, space and crystal run at 60 fps, and no line was l
 The limit of 2,048 active objects does not depend on the clock. Thus forest 2, forest 3 and blend 3 have `DROP` on this board
 too.
 
-These values are from a Linux system that loaded the bitstream while it was in operation. Not tested: the start from the SD
-card, other monitors than one capture device, other video modes, and operation for many hours.
+These values are from a Linux system that loaded the bitstream while it was in operation. The show scenes also
+run from the SD card image. Not tested: other displays and video modes, and
+operation for many hours.
 
 ## KR260
 
@@ -151,8 +152,8 @@ The show scenes voxel, clock, space, crystal and race run at 60 fps, and no line
 | features 3 | 17.7 | 31.0 | 31.4 | 12.3 ms | 37,948 | 0 |
 
 These values are from a Linux system that loaded the bitstream while it was in operation, with an active DisplayPort to HDMI
-adapter and a capture device. Not tested: the start from the SD card, a DisplayPort monitor, a different KR260, and operation
-for many hours.
+adapter and a capture device. The show scenes also run from the SD card image. Not tested: other displays, a
+different KR260, and operation for many hours.
 
 ## RK7100
 
@@ -189,5 +190,6 @@ The show scenes voxel, clock, space, crystal and race run at 59.5 to 59.9 fps, a
 
 The processor sets the limit in forest 3, blend 3 and features 2.
 
-These values are from a Linux system that loaded the bitstream while it was in operation, with a capture device. Not tested: the
-start from the SD card, a monitor, a DVI display, and operation for many hours.
+These values are from a Linux system that loaded the bitstream while it was in operation, with a capture device. The show
+scenes also run from the SD card image. Not tested: other displays, DVI, and operation for
+many hours.

@@ -39,11 +39,10 @@ Ubuntu 24.04 (x86-64), about 10 GB of free disk space (without Vivado).
 
 For the ZCU106, use `PLATFORM=zcu106`. FSBL, PMU firmware, TF-A and U-Boot come from
 [soc-prebuilt-firmware](https://github.com/Xilinx/soc-prebuilt-firmware) of AMD, thus `xsa-export` and step 2 are not necessary.
-Set the boot mode switch SW6 to SD. The start from the SD card is not tested yet on this board.
+Set the boot mode switch SW6 to SD.
 
 For the KR260, use `PLATFORM=kr260`. `xsa-export` and step 2 are not necessary: the board starts from the firmware in its
-QSPI flash. There is no `BOOT.bin`, the boot script loads the bitstream from the card. The start from the SD card is not
-tested yet on this board.
+QSPI flash. There is no `BOOT.bin`, the boot script loads the bitstream from the card.
 
 - The card slot is a USB device. Remove all USB disks before the start.
 - Use a DisplayPort monitor or an **active** DisplayPort to HDMI adapter. A passive adapter does not work.
@@ -52,8 +51,8 @@ tested yet on this board.
 - `constraints/kr260_sgpu_placement.xdc` and `kr260_sgpu_late.xdc` keep some slices empty, as in the tested bitstream. You can
   delete the `PROHIBIT` lines, but then the build gives a different bitstream.
 
-For the RK7100, use `PLATFORM=rk7100` with all steps. Set the board to the start from the SD card. The start from the SD card is not
-tested yet on this board. The fan operates at 50 %, without regulation.
+For the RK7100, use `PLATFORM=rk7100` with all steps. Set the board to the start from the SD card. The fan operates
+at 50 %, without regulation.
 
 `FLOW=<flow> make help` shows the actions and the variables of a flow. `firmware/common/checkouts.txt` has the external
 sources.
