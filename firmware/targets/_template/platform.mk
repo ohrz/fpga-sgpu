@@ -32,7 +32,8 @@ UBOOT_DTS_FILES			:=
 UBOOT_PATCHES			:=
 
 # boot: files = FSBL and U-Boot from the flows; soc-prebuilt = the files of soc-prebuilt-firmware (zynqmp),
-# BOOT_SOC_PREBUILT_PATH is the directory of the board in it
+# BOOT_SOC_PREBUILT_PATH is the directory of the board in it; qspi = the boot firmware is in the flash of the board,
+# boot.scr loads the bitstream
 BOOT_FSBL_UART			:= ps7_uart_0
 BOOT_FIRMWARE			:= files
 BOOT_DEFAULT_TOPLEVEL	:= <board>_sgpu

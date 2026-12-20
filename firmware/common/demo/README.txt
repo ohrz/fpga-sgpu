@@ -1,7 +1,10 @@
 fpga-sgpu demo image for @PLATFORM@, built from https://github.com/ohrz/fpga-sgpu (@REVISION@)
 
-Set the board to SD boot, connect the video output to a 1920x1080 60 Hz display and switch the board on.
-The scenes start after some seconds. The serial console (115200 baud) has a shell.
+1. Set the start from the SD card. Zybo Z7-20: jumper JP5 to SD. ZCU106: switch SW6 to SD. KR260: no switch, but
+   remove all USB disks.
+2. Connect a 1920x1080 60 Hz display. Zybo Z7-20, ZCU106: the HDMI output. KR260: a DisplayPort monitor or an active
+   DisplayPort to HDMI adapter (a passive adapter does not work).
+3. Switch the board on. The scenes start after some seconds. The serial console (115200 baud) has a shell.
 
 The system runs in memory and writes nothing to the card. There is no network and no password.
 

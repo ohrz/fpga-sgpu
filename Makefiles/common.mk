@@ -55,6 +55,9 @@ ifneq ($(filter $(PLATFORM),$(SUPPORTED_PLATFORMS)),)
 include firmware/targets/$(PLATFORM)/platform.mk
 # defaults of the architecture (PLATFORM_ARCH zynq, zynqmp) for what the profile leaves out
 include $(dir $(lastword $(filter %common.mk,$(MAKEFILE_LIST))))arch-$(PLATFORM_ARCH).mk
+# files of the FAT partition (FLOW=boot make copy). BOOT_FIRMWARE := qspi: boot.scr loads the bitstream
+BOOT_KERNEL			:= $(if $(filter zynq,$(PLATFORM_ARCH)),zImage,Image)
+BOOT_FAT_FILES		:= $(if $(filter qspi,$(BOOT_FIRMWARE)),$(BOOT_DEFAULT_TOPLEVEL).bit.bin,BOOT.bin) boot.scr uEnv.txt $(BOOT_KERNEL) $(BOOT_KERNEL_DTB)
 endif
 endif
 

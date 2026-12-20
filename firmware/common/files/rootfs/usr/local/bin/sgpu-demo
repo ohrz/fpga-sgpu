@@ -2,13 +2,17 @@
 # The show scenes of sgpu_gltest in a loop, with the HUD of the FPGA. Run it as root. It starts at boot
 # (sgpu-demo.service, or inittab of the demo image). Arguments: the scenes (default: all).
 PATH=/usr/local/bin:$PATH
-# boards with a program for the video mode (the display driver can need some seconds after the boot)
-if command -v hdmi-mode > /dev/null; then
-    n=0
-    until hdmi-mode start || [ $n -ge 10 ]; do n=$((n + 1)); sleep 1; done
-fi
+# boards with a program for the video output. It does nothing if the output is on already
+video() {
+    for program in hdmi-mode dp-live; do
+        if command -v $program > /dev/null; then $program start; return; fi
+    done
+}
+n=0    # the display driver can need some seconds after the boot
+until video || [ $n -ge 10 ]; do n=$((n + 1)); sleep 1; done
 while true; do
     for scene in ${*:-voxel clock space crystal race}; do
+        video    # the display can be new
         case $scene in
         voxel|space) level=3 ;;
         crystal)     level=2 ;;

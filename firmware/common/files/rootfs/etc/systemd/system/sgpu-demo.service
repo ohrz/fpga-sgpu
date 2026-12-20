@@ -1,5 +1,5 @@
 [Unit]
-Description=SGPU demo: the show scenes on the HDMI output
+Description=SGPU demo: the show scenes on the video output
 
 [Service]
 ExecStart=/usr/local/bin/sgpu-demo

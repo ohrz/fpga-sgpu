@@ -29,10 +29,10 @@ Ubuntu 24.04 (x86-64), about 10 GB of free disk space (without Vivado).
 | Step | Command (with `PLATFORM=<board>`) | Result in `firmware/build/<board>/` |
 |---|---|---|
 | 1 | `FLOW=vivado make setup`, `create`, `build`, `xsa-export` | `2025.2/hw/bins/<design>.bit`, `.bit.bin`, `.xsa` |
-| 2 | `FLOW=uboot make build` (not for the ZCU106) | `2025.2/u-boot-xlnx/u-boot.elf` |
+| 2 | `FLOW=uboot make build` (Zybo only) | `2025.2/u-boot-xlnx/u-boot.elf` |
 | 3 | `FLOW=kernel make build` | `2025.2/kernel/`: kernel, device tree, packages |
 | 4 | `FLOW=sgpu make package` | `sgpu-rootfs.tgz`: driver, scenes, demo service |
-| 5 | `FLOW=boot make copy` | `2025.2/boot/`: `BOOT.bin` and the files of the FAT partition |
+| 5 | `FLOW=boot make copy` | `2025.2/boot/`: the files of the FAT partition |
 | Demo | `FLOW=demo make image` | `fpga-sgpu-demo-<board>.img.xz` |
 | Ubuntu | `FLOW=rootfs make build` | `ubuntu24.04-console-rootfs/` |
 | Ubuntu | `FLOW=rootfs make image` | `fpga-sgpu-<board>.img` |
@@ -41,12 +41,23 @@ For the ZCU106, use `PLATFORM=zcu106`. FSBL, PMU firmware, TF-A and U-Boot come 
 [soc-prebuilt-firmware](https://github.com/Xilinx/soc-prebuilt-firmware) of AMD, thus `xsa-export` and step 2 are not necessary.
 Set the boot mode switch SW6 to SD. The start from the SD card is not tested yet on this board.
 
+For the KR260, use `PLATFORM=kr260`. `xsa-export` and step 2 are not necessary: the board starts from the firmware in its
+QSPI flash. There is no `BOOT.bin`, the boot script loads the bitstream from the card. The start from the SD card is not
+tested yet on this board.
+
+- The card slot is a USB device. Remove all USB disks before the start.
+- Use a DisplayPort monitor or an **active** DisplayPort to HDMI adapter. A passive adapter does not work.
+- The display must have the mode 1920×1080 at 60 Hz. `dp-live status` tells if it shows the picture of the FPGA.
+- The fan operates at full speed. To decrease the speed, write 0 to 255 to `/sys/class/hwmon/hwmon*/pwm1` of `pwmfan`.
+- `constraints/kr260_sgpu_placement.xdc` and `kr260_sgpu_late.xdc` keep some slices empty, as in the tested bitstream. You can
+  delete the `PROHIBIT` lines, but then the build gives a different bitstream.
+
 `FLOW=<flow> make help` shows the actions and the variables of a flow. `firmware/common/checkouts.txt` has the external
 sources.
 
 ## On the board
 
-Both images start the show scenes on the HDMI output. The demo image has a shell on the serial console (115200 baud). The
+Both images start the show scenes on the video output. The demo image has a shell on the serial console (115200 baud). The
 system is in memory, thus you can switch the board off at any time.
 
 The image with Ubuntu:
@@ -55,7 +66,7 @@ The image with Ubuntu:
 - Log in on the serial console (115200 baud) or with SSH (DHCP): user `fpga`, password `fpga`. The user can use `sudo`.
   **Change the password before you connect the board to an open network**, or set `ROOTFS_PASSWORD` for the build.
 - For SSH as `root` with a key, copy the public key to the file `authorized_keys` on the FAT partition.
-- Start a scene: `sudo hdmi-mode start`, then `sudo sgpu_gltest -m space -l 3 -i`. `sgpu_gltest -L` lists the scenes.
+- Start a scene: `sudo hdmi-mode start` (Zybo) or `sudo dp-live start` (KR260), then `sudo sgpu_gltest -m space -l 3 -i`. `sgpu_gltest -L` lists the scenes.
 
 ## Tests
 

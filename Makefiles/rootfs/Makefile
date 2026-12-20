@@ -16,7 +16,7 @@ KERNEL_OUT		:= $(STAGE)/$(VIVADO_VER)/kernel
 BOOT_DIR		:= $(STAGE)/$(VIVADO_VER)/boot
 ROOTFS_DIR		:= $(STAGE)/ubuntu24.04-console-rootfs
 IMAGE			:= $(STAGE)/fpga-sgpu-$(PLATFORM).img
-IMAGE_FILES		:= $(addprefix $(BOOT_DIR)/,BOOT.bin boot.scr uEnv.txt $(if $(filter zynq,$(PLATFORM_ARCH)),zImage,Image) $(BOOT_KERNEL_DTB))
+IMAGE_FILES		:= $(addprefix $(BOOT_DIR)/,$(BOOT_FAT_FILES))
 IMAGE_FAT_MB	?= 256
 # password of the accounts root and fpga
 ROOTFS_PASSWORD	?= fpga

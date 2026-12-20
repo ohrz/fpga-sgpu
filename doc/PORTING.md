@@ -1,7 +1,7 @@
 # Port to a new board
 
 A board is one directory, `firmware/targets/<board>/`. Nothing else in the repository knows the board. The examples
-are the Zybo Z7-20 (Zynq-7000) and the ZCU106 (Zynq UltraScale+).
+are the Zybo Z7-20 (Zynq-7000), the ZCU106 and the KR260 (Zynq UltraScale+).
 
 | File | Content |
 |---|---|
@@ -56,7 +56,8 @@ A Zynq UltraScale+ also needs a node `xlnx,afi-fpga` with the widths of the PS-P
 ([example](../firmware/targets/zcu106/dts/zynqmp-zcu106-sgpu.dts)).
 
 A board without a frame buffer can use the wrapper `firmware/common/hdl/sgpu_axi_video.vhd`: it has AXI4 ports and a black
-picture as the source. `firmware/common/hdl/hdmi-tx` makes the HDMI symbols.
+picture as the source. `firmware/common/hdl/hdmi-tx` makes the HDMI symbols. The KR260 uses the DisplayPort of the
+processor in place of a transmitter in the FPGA.
 
 ## Steps
 

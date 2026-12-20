@@ -1,0 +1,1 @@
+bootargs=console=ttyPS1,115200 root=/dev/sda2 rw rootwait cpuidle.off=1 cma=256M net.ifnames=0 video=DP-1:1920x1080@60

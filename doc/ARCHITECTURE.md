@@ -73,7 +73,20 @@ Design principles:
 | List memory | 160 MiB of CMA from the driver `sgpu_uio` |
 | Memory ports | transform unit and list fetch on HP1, list sort on HP3, 64 bits. The device tree sets the port widths |
 
-The HDMI transmitter is not part of the portable core. The core gets a video stream and gives
+### 3.3 KR260
+
+| Parameter | Value |
+|---|---|
+| FPGA | XCK26-2LV (Kria K26, Zynq UltraScale+), 117120 LUT, 144 BRAM36, 64 URAM, 1248 DSP48E2 |
+| Processor, OS | 4 × Cortex-A53 (64-bit programs), Linux |
+| Video format | 1920×1080p60 (2200 × 1125 at 148.5 MHz), 1 pixel for each clock |
+| Core clock | 275 MHz. The register path has half of it |
+| Video source | a black picture from `sgpu_axi_video` |
+| Video output | the DisplayPort of the processor system. `kr260_dp_live` gives the picture to its live video input, and the program `dp-live` changes the source from the Linux frame buffer to this input |
+| List memory | 160 MiB of CMA from the driver `sgpu_uio` |
+| Memory ports | transform unit and list fetch on HP2, list sort on HP3, 64 bits. The device tree sets the port widths |
+
+The video transmitter is not part of the portable core. The core gets a video stream and gives
 a video stream. The SGPU does not store the input video.
 
 ## 4. Overview and data path

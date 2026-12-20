@@ -37,6 +37,7 @@ OpenGL ES 1.1 program ([source](firmware/common/sgpu/sw/gltests)), and the same 
 |---|---|---|
 | Digilent Zybo Z7-20 | XC7Z020-1 | 1080p60, core 150 MHz: 42,442 LUT, 139 BRAM36, 209 DSP. **The timing is not met** (worst slack −0.219 ns): tested on one board |
 | AMD ZCU106 | XCZU7EV-2 | 1080p60, core 333 MHz: 38,409 LUT, 119.5 BRAM36, 4 URAM, 208 DSP. The timing is met. The design is tested on one board, the SD card image is **not tested** |
+| AMD KR260 | XCK26-2LV | 1080p60 on the DisplayPort, core 275 MHz: 37,208 LUT, 119.5 BRAM36, 4 URAM, 208 DSP. The timing is met. The design is tested on one board, the SD card image is **not tested** |
 
 [PORTING.md](doc/PORTING.md) tells how to add a board.
 
@@ -58,7 +59,7 @@ Vivado 2025.2 on Ubuntu 24.04. The packages are in [BUILD.md](doc/BUILD.md).
     PLATFORM=zybo-z7-20 make demo-image                           # bitstream, U-Boot, Linux, SD card image with the scenes
     PLATFORM=zybo-z7-20 FLOW=demo SDCARD=/dev/sdX make write      # erases the card
 
-For the ZCU106, use `PLATFORM=zcu106`. `make image` makes an image with Ubuntu and SSH. To run the tests without a board and without Vivado:
+The other boards are `PLATFORM=zcu106` and `PLATFORM=kr260`. `make image` makes an image with Ubuntu and SSH. To run the tests without a board and without Vivado:
 
     make test
 
@@ -69,7 +70,7 @@ For the ZCU106, use `PLATFORM=zcu106`. `make image` makes an image with Ubuntu a
 | [BUILD.md](doc/BUILD.md) | packages, build steps, use of the board, tests |
 | [PORTING.md](doc/PORTING.md) | a new board |
 | [OPTIONS.md](doc/OPTIONS.md) | the generics of the core |
-| [PERFORMANCE.md](doc/PERFORMANCE.md) | area, timing, frame rates of the two boards |
+| [PERFORMANCE.md](doc/PERFORMANCE.md) | area, timing, frame rates of the boards |
 | [ARCHITECTURE.md](doc/ARCHITECTURE.md) | the hardware, the list format, the registers |
 | [GL_PROFILE.md](doc/GL_PROFILE.md) | the OpenGL ES profile and the driver |
 

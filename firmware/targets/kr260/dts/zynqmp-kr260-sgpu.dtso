@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * KR260 with the design kr260_sgpu: the nodes of the PL. The kernel build puts this overlay and the device tree of the
+ * board into one file, zynqmp-kr260-sgpu.dtb (0001-arm64-dts-zynqmp-kr260-sgpu.patch).
+ *
+ * boot.scr loads the bitstream. The CMA area (cma= in uEnv.txt) has the list memory of the SGPU.
+ */
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	model = "ZynqMP KR260 revB, SGPU";
+
+	/*
+	 * Widths of the PS-PL ports. The index is 2 * port for RDCTRL and 2 * port + 1 for WRCTRL (port 2 = HP0 .. 5 = HP3),
+	 * 1 = 64 bits: HP2 and HP3. Entry 14 (FPD_SLCR afi_fs) = 0: HPM0_FPD and HPM1_FPD with 32 bits.
+	 */
+	afi {
+		compatible = "xlnx,afi-fpga";
+		config-afi = <8 1>, <9 1>, <10 1>, <11 1>, <14 0>;
+	};
+};
+
+/* kr260_sgpu_status.vhd inverts the PWM (FAN_EN is active low), thus the polarity is normal here */
+&pwm_fan {
+	pwms = <&ttc0 2 40000 0>;
+};
+
+&amba {
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	/* registers, pl_ps_irq0[0] = SPI 89, level high */
+	sgpu@a0000000 {
+		compatible = "konstantin,sgpu-uio";
+		reg = <0x0 0xa0000000 0x0 0x10000>;
+		interrupt-parent = <&gic>;
+		interrupts = <0 89 4>;
+		konstantin,list-bytes = <0x0a000000>;
+	};
+};

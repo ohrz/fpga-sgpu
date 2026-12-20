@@ -19,8 +19,7 @@ GEN_INIT_CPIO	:= $(STAGE)/$(VIVADO_VER)/linux-xlnx/usr/gen_init_cpio
 BUSYBOX			:= $(DEMO_DIR)/busybox
 BUSYBOX_MAKE	:= $(MAKE) -C $(BUSYBOX) ARCH=$(KERNEL_ARCH) CROSS_COMPILE=$(KERNEL_CROSS_COMPILE)
 IMAGE			:= $(STAGE)/fpga-sgpu-demo-$(PLATFORM).img
-IMAGE_FILES		:= $(addprefix $(BOOT_DIR)/,BOOT.bin boot.scr uEnv.txt $(if $(filter zynq,$(PLATFORM_ARCH)),zImage,Image) $(BOOT_KERNEL_DTB)) \
-				   $(DEMO_DIR)/initramfs.gz $(DEMO_DIR)/README.txt
+IMAGE_FILES		:= $(addprefix $(BOOT_DIR)/,$(BOOT_FAT_FILES)) $(DEMO_DIR)/initramfs.gz $(DEMO_DIR)/README.txt
 IMAGE_FAT_MB	?= 64
 
 .PHONY: help build image write clean

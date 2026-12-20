@@ -1,7 +1,7 @@
 # Measured values
 
 All values are from the boards, at 1920 × 1080 and 60 Hz. The sections up to "How to get 60 fps" are for the Zybo Z7-20: core clock
-150 MHz, 2,250 core clocks for each line. The last section is for the ZCU106.
+150 MHz, 2,250 core clocks for each line. The last sections are for the ZCU106 and the KR260.
 
 ## Bitstream
 
@@ -117,3 +117,39 @@ too.
 
 These values are from a Linux system that loaded the bitstream while it was in operation. Not tested: the start from the SD
 card, other monitors than one capture device, other video modes, and operation for many hours.
+
+## KR260
+
+The RTL and the options are the same as on the other boards. The core clock is 275 MHz: 300 MHz does not meet the timing
+(worst slack −0.203 ns). A line has 4,074 core clocks. The processor is a Cortex-A53.
+
+| Resource | Used | Device XCK26 |
+|---|---:|---:|
+| LUT | 37,208 | 117,120 |
+| BRAM36 | 119.5 | 144 |
+| URAM | 4 | 64 |
+| DSP | 208 | 1,248 |
+
+The timing is met: worst slack +0.039 ns, hold +0.010 ns. A build from this repository gave the same file
+as the tested one, bit for bit (MD5 of `kr260_sgpu.bit.bin`: `3dd7a88206e17cd2430905d48965fa45`).
+
+The show scenes voxel, clock, space, crystal and race run at 60 fps, and no line was lost. The benchmark scenes:
+
+| Scene | fps Zybo | fps KR260 | fps ZCU106 | CPU time KR260 | `FILL_ABORT` KR260 | `DROP` KR260 |
+|---|---:|---:|---:|---:|---:|---:|
+| forest 1 | 60.0 | 60.0 | 60.0 | 1.3 ms | 0 | 0 |
+| forest 2 | 60.0 | 60.0 | 60.0 | 5.5 ms | 0 | 214,208 |
+| forest 3 | 22.1 | 48.5 | 53.1 | 16.9 ms | 0 | 464,075 |
+| lights 1 | 60.0 | 60.0 | 60.0 | 0.4 ms | 0 | 0 |
+| lights 2 | 60.0 | 60.0 | 60.0 | 1.3 ms | 0 | 0 |
+| lights 3 | 44.1 | 60.0 | 60.0 | 3.4 ms | 0 | 0 |
+| blend 1 | 60.0 | 60.0 | 60.0 | 0.9 ms | 0 | 0 |
+| blend 2 | 60.0 | 60.0 | 60.0 | 2.8 ms | 36,737 | 0 |
+| blend 3 | 26.8 | 60.0 | 60.0 | 9.7 ms | 59,191 | 347,394 |
+| features 1 | 59.9 | 60.0 | 60.0 | 4.7 ms | 0 | 0 |
+| features 2 | 43.3 | 60.0 | 60.0 | 7.6 ms | 0 | 0 |
+| features 3 | 17.7 | 31.0 | 31.4 | 12.3 ms | 37,948 | 0 |
+
+These values are from a Linux system that loaded the bitstream while it was in operation, with an active DisplayPort to HDMI
+adapter and a capture device. Not tested: the start from the SD card, a DisplayPort monitor, a different KR260, and operation
+for many hours.
