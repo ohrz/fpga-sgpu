@@ -1,0 +1,12 @@
+# External sources, cloned into _Checkouts/<name> by firmware/common/scripts/checkout.sh:
+#
+#   name  url  branch  rev  options
+#
+#   branch   - = the default branch; $VIVADO_VER is the Vivado version
+#   rev      commit or tag, checked after the clone; - = the tip of the branch
+#   options  shallow (--depth 1), submodules (--recursive), or -
+#
+# vivado-library: rgb2dvi (HDMI output of the Zybo). soc-prebuilt-firmware: FSBL, PMU firmware, TF-A and
+# U-Boot of the ZynqMP boards.
+vivado-library         https://github.com/Digilent/vivado-library.git      master                 f4613fff005b098065fd5d619a2b88e55720a423  -
+soc-prebuilt-firmware  https://github.com/Xilinx/soc-prebuilt-firmware     xlnx_rel_v$VIVADO_VER  -                                         shallow

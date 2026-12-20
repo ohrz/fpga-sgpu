@@ -1,0 +1,4 @@
+# Analysis order of rtl/geometry. One VHDL file per line, relative to this directory.
+sgpu_line_walker.vhd
+sgpu_tri_setup.vhd
+sgpu_tri_setup_stream.vhd

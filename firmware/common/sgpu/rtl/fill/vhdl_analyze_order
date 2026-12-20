@@ -1,0 +1,7 @@
+# Analysis order of rtl/fill. One VHDL file per line, relative to this directory.
+sgpu_test_fill.vhd
+sgpu_blend_factors.vhd
+sgpu_stencil_line.vhd
+sgpu_glyph_tex.vhd
+sgpu_pattern_pkg.vhd
+sgpu_fill_unit.vhd

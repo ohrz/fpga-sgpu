@@ -1,0 +1,138 @@
+diff --git a/drivers/clk/xilinx/clk-xlnx-clock-wizard.c b/drivers/clk/xilinx/clk-xlnx-clock-wizard.c
+index d016f716d..084b2dd54 100644
+--- a/drivers/clk/xilinx/clk-xlnx-clock-wizard.c
++++ b/drivers/clk/xilinx/clk-xlnx-clock-wizard.c
+@@ -95,6 +95,8 @@
+ #define WZRD_D_MAX			106ULL
+ #define WZRD_VCO_MIN			800000000ULL
+ #define WZRD_VCO_MAX			1600000000ULL
++/* lowest phase detector frequency (input / D) of MMCME2 (7 series) and MMCME4 */
++#define WZRD_PFD_MIN			10000000ULL
+ #define WZRD_O_MIN			2ULL
+ #define WZRD_O_MAX			128ULL
+ #define VER_WZRD_M_MIN			4
+@@ -130,6 +132,9 @@ enum clk_wzrd_int_clks {
+  * @axi_clk:		Handle to input clock 's_axi_aclk'
+  * @clks_internal:	Internal clocks
+  * @speed_grade:	Speed grade of the device
++ * @vco_min:		Lowest VCO frequency in Hz
++ * @vco_max:		Highest VCO frequency in Hz
++ * @m_max:		Highest multiplier
+  * @suspended:		Flag indicating power state of the device
+  * @clk_data:		Output clock data
+  */
+@@ -140,6 +145,9 @@ struct clk_wzrd {
+ 	struct clk *axi_clk;
+ 	struct clk_hw *clks_internal[wzrd_clk_int_max];
+ 	unsigned int speed_grade;
++	u64 vco_min;
++	u64 vco_max;
++	u32 m_max;
+ 	bool suspended;
+ 	struct clk_hw_onecell_data clk_data;
+ };
+@@ -159,6 +167,9 @@ struct clk_wzrd {
+  * @d:	value of the common divider
+  * @o:	value of the leaf divider
+  * @o_frac:	value of the fractional leaf divider
++ * @vco_min:	lowest VCO frequency in Hz
++ * @vco_max:	highest VCO frequency in Hz
++ * @m_max:	highest multiplier
+  * @lock:	register lock
+  */
+ struct clk_wzrd_divider {
+@@ -174,6 +185,9 @@ struct clk_wzrd_divider {
+ 	u32 d;
+ 	u32 o;
+ 	u32 o_frac;
++	u64 vco_min;
++	u64 vco_max;
++	u32 m_max;
+ 	spinlock_t *lock;  /* divider lock */
+ };
+ 
+@@ -386,25 +400,27 @@ static int clk_wzrd_get_divisors(struct clk_hw *hw, unsigned long rate,
+ 	u64 m, d, o;
+ 	u64 mmin, mmax, dmin, dmax, omin, omax, mdmin, mdmax;
+ 
++	/* M and O in steps of 1/8 (fractional CLKFBOUT and CLKOUT0) */
+ 	mmin = WZRD_M_MIN << 3;
+-	mmax = WZRD_M_MAX << 3;
++	mmax = (u64)divider->m_max << 3;
+ 	dmin = WZRD_D_MIN;
+-	dmax = WZRD_D_MAX;
++	dmax = min(WZRD_D_MAX, div64_u64(parent_rate, WZRD_PFD_MIN));
+ 	omin = WZRD_O_MIN << 3;
+ 	omax = WZRD_O_MAX << 3;
+-	vcomin = WZRD_VCO_MIN << 3;
+-	vcomax = WZRD_VCO_MAX << 3;
++	vcomin = divider->vco_min << 3;
++	vcomax = divider->vco_max << 3;
+ 
+ 	for (m = mmin; m <= mmax; m++) {
+-		mdmin = max(dmin, div64_u64(parent_rate * m + vcomax / 2, vcomax));
+-		mdmax = min(dmax, div64_u64(parent_rate * m + vcomin / 2, vcomin));
++		/* every D with vcomin <= parent_rate * m / d <= vcomax */
++		mdmin = max(dmin, DIV64_U64_ROUND_UP(parent_rate * m, vcomax));
++		mdmax = min(dmax, div64_u64(parent_rate * m, vcomin));
+ 		for (d = mdmin; d <= mdmax; d++) {
+ 			vco_freq = DIV_ROUND_CLOSEST_ULL((parent_rate * m), d);
+ 			o = DIV_ROUND_CLOSEST_ULL(vco_freq, rate);
+ 			if (o < omin || o > omax)
+ 				continue;
+ 			freq = DIV_ROUND_CLOSEST_ULL(vco_freq, o);
+-			diff = freq - rate;
++			diff = freq > rate ? freq - rate : rate - freq;
+ 			if (diff < best_diff) {
+ 				best_diff = diff;
+ 				divider->m = m >> 3;
+@@ -661,7 +677,8 @@ static long clk_wzrd_round_rate_all(struct clk_hw *hw, unsigned long rate,
+ 	d = divider->d;
+ 	o = divider->o;
+ 
+-	rate = div_u64(*prate * (m * 1000 + divider->m_frac), d * (o * 1000 + divider->o_frac));
++	/* 64-bit product: *prate is 32 bits wide on 32-bit ARM (Zynq-7000) */
++	rate = div_u64((u64)*prate * (m * 1000 + divider->m_frac), d * (o * 1000 + divider->o_frac));
+ 	return rate;
+ }
+ 
+@@ -885,6 +902,7 @@ static struct clk_hw *clk_wzrd_register_divider(struct device *dev,
+ 					     u32 div_type,
+ 					     spinlock_t *lock)
+ {
++	struct clk_wzrd *clk_wzrd = dev_get_drvdata(dev);
+ 	struct clk_wzrd_divider *div;
+ 	struct clk_hw *hw;
+ 	struct clk_init_data init;
+@@ -905,6 +923,9 @@ static struct clk_hw *clk_wzrd_register_divider(struct device *dev,
+ 	init.parent_names =  &parent_name;
+ 	init.num_parents =  1;
+ 
++	div->vco_min = clk_wzrd->vco_min;
++	div->vco_max = clk_wzrd->vco_max;
++	div->m_max = clk_wzrd->m_max;
+ 	div->base = base;
+ 	div->offset = offset;
+ 	div->shift = shift;
+@@ -1177,6 +1198,21 @@ static int clk_wzrd_probe(struct platform_device *pdev)
+ 		return -EINVAL;
+ 	}
+ 
++	/*
++	 * VCO range and highest multiplier of the MMCM; the defaults are those of
++	 * UltraScale+ (MMCME4).  7 series (MMCME2, e.g. Zynq-7000 -2: 600-1440 MHz,
++	 * M up to 64) set "konstantin,vco-range-hz" and "konstantin,mult-max".
++	 */
++	clk_wzrd->vco_min = WZRD_VCO_MIN;
++	clk_wzrd->vco_max = WZRD_VCO_MAX;
++	clk_wzrd->m_max = WZRD_M_MAX;
++	if (!of_property_read_u64_index(np, "konstantin,vco-range-hz", 0, &clk_wzrd->vco_min))
++		of_property_read_u64_index(np, "konstantin,vco-range-hz", 1, &clk_wzrd->vco_max);
++	of_property_read_u32(np, "konstantin,mult-max", &clk_wzrd->m_max);
++	if (clk_wzrd->vco_min >= clk_wzrd->vco_max ||
++	    clk_wzrd->m_max < WZRD_M_MIN || clk_wzrd->m_max > WZRD_M_MAX)
++		return dev_err_probe(&pdev->dev, -EINVAL, "invalid VCO range or multiplier limit\n");
++
+ 	if (!of_property_present(np, "xlnx,static-config")) {
+ 		ret = of_property_read_u32(np, "xlnx,speed-grade", &clk_wzrd->speed_grade);
+ 		if (!ret) {

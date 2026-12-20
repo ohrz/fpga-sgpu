@@ -1,0 +1,375 @@
+diff --git a/drivers/gpu/drm/xlnx/Kconfig b/drivers/gpu/drm/xlnx/Kconfig
+index 3e02b008f..4e974d866 100644
+--- a/drivers/gpu/drm/xlnx/Kconfig
++++ b/drivers/gpu/drm/xlnx/Kconfig
+@@ -140,6 +140,16 @@ config DRM_XLNX_PL_DISP
+ 	  choose this option if your display pipeline needs one
+ 	  crtc and plane object with single DMA connected.
+ 
++config DRM_XLNX_BRIDGE_ENCODER
++	tristate "Xilinx DRM encoder for an external DRM bridge"
++	depends on DRM_XLNX
++	select DRM_KMS_HELPER
++	help
++	  Encoder component of the Xilinx DRM pipeline that passes the output of a
++	  CRTC (e.g. the PL display) on to an external DRM bridge, such as an
++	  ADV7511 HDMI transmitter or a display connector (compatible
++	  "konstantin,drm-bridge-encoder").
++
+ config DRM_XLNX_SDI
+ 	tristate "Xilinx DRM SDI Subsystem Driver"
+ 	depends on DRM_XLNX
+diff --git a/drivers/gpu/drm/xlnx/Makefile b/drivers/gpu/drm/xlnx/Makefile
+index b9083cdb8..36e245876 100644
+--- a/drivers/gpu/drm/xlnx/Makefile
++++ b/drivers/gpu/drm/xlnx/Makefile
+@@ -17,6 +17,7 @@ obj-$(CONFIG_DRM_XLNX_DSI) += xlnx_dsi.o
+ obj-$(CONFIG_DRM_XLNX_HDMITX) += xlnx_hdmi.o
+ obj-$(CONFIG_DRM_XLNX_MIXER) += xlnx_mixer.o
+ obj-$(CONFIG_DRM_XLNX_PL_DISP) += xlnx_pl_disp.o
++obj-$(CONFIG_DRM_XLNX_BRIDGE_ENCODER) += xlnx_bridge_enc.o
+ xlnx-sdi-objs += xlnx_sdi.o xlnx_sdi_timing.o
+ obj-$(CONFIG_DRM_XLNX_SDI) += xlnx-sdi.o
+ obj-$(CONFIG_DRM_XLNX_HDCP) += hdcp/
+diff --git a/drivers/gpu/drm/xlnx/xlnx_bridge_enc.c b/drivers/gpu/drm/xlnx/xlnx_bridge_enc.c
+new file mode 100644
+index 000000000..24100e996
+--- /dev/null
++++ b/drivers/gpu/drm/xlnx/xlnx_bridge_enc.c
+@@ -0,0 +1,324 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Encoder component for the Xilinx DRM driver (xlnx_drv) that passes the output of a
++ * CRTC such as "xlnx,pl-disp" on to an external DRM bridge: an HDMI transmitter chip
++ * (adi,adv7511), a display connector (hdmi-connector, dvi-connector), ...
++ *
++ * Device tree: port@0 is the input from the CRTC (its endpoint points at the CRTC's
++ * port), port@1 the output to the bridge.  The Xilinx DRM master collects this node as
++ * a component through the OF graph of the CRTC.
++ *
++ *	hdmi_encoder {
++ *		compatible = "konstantin,drm-bridge-encoder";
++ *		clocks = <&pixel_clk>;		// optional, see below
++ *		ports {
++ *			port@0 { reg = <0>; enc_in: endpoint { remote-endpoint = <&pl_disp_out>; }; };
++ *			port@1 { reg = <1>; enc_out: endpoint { remote-endpoint = <&adv7511_in>; }; };
++ *		};
++ *	};
++ *
++ * Without "clocks" the bridge brings its own connector.  With "clocks" the pixel clock of
++ * the pipeline is fixed at that clock's rate (e.g. a PL design with an MMCM for 1080p60
++ * only): the encoder creates the connector itself (detection and EDID from the bridge
++ * chain), adds the CEA-861 modes of that pixel clock even if the sink's EDID lacks them
++ * (PC monitors with only DMT/CVT modes) and rejects every mode of another pixel clock.
++ *
++ * With "konstantin,pixel-clock-range-khz = <min max>" (and no "clocks") the encoder also
++ * creates the connector, for bridges that do not bring one (display-connector) or a
++ * pipeline that only works within a pixel clock range (TMDS serializer in the PL, an MMCM
++ * with a fixed multiplier): it offers the sink's modes within the range.
++ */
++
++#include <linux/clk.h>
++#include <linux/component.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_bridge.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_device.h>
++#include <drm/drm_edid.h>
++#include <drm/drm_encoder.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_of.h>
++#include <drm/drm_probe_helper.h>
++#include <drm/drm_simple_kms_helper.h>
++
++/* highest CEA-861 VIC known to drm_display_mode_from_cea_vic() */
++#define XLNX_BRIDGE_ENC_MAX_VIC		219
++
++struct xlnx_bridge_enc {
++	struct drm_encoder encoder;
++	struct drm_connector connector;
++	struct drm_bridge *bridge;
++	unsigned long fixed_khz;	/* 0: no fixed pixel clock */
++	u32 range_khz[2];		/* min, max; max 0: no range */
++};
++
++/* the encoder creates the connector (otherwise the bridge chain does) */
++static bool xlnx_bridge_enc_own_connector(struct xlnx_bridge_enc *be)
++{
++	return be->fixed_khz || be->range_khz[1];
++}
++
++static inline struct xlnx_bridge_enc *connector_to_be(struct drm_connector *connector)
++{
++	return container_of(connector, struct xlnx_bridge_enc, connector);
++}
++
++/* last bridge of the chain with the given op (detection, EDID), NULL without one */
++static struct drm_bridge *xlnx_bridge_enc_find(struct xlnx_bridge_enc *be, int op)
++{
++	struct drm_bridge *bridge, *found = NULL;
++
++	for (bridge = be->bridge; bridge; bridge = drm_bridge_get_next_bridge(bridge))
++		if (bridge->ops & op)
++			found = bridge;
++	return found;
++}
++
++static bool xlnx_bridge_enc_clock_ok(struct xlnx_bridge_enc *be, int clock_khz)
++{
++	/* 0.5 %: a 59.94-Hz timing also passes and then runs at 60 Hz */
++	if (be->fixed_khz)
++		return abs(clock_khz - (int)be->fixed_khz) * 200 <= (int)be->fixed_khz;
++	if (be->range_khz[1])
++		return clock_khz >= be->range_khz[0] && clock_khz <= be->range_khz[1];
++	return true;
++}
++
++static enum drm_connector_status
++xlnx_bridge_enc_detect(struct drm_connector *connector, bool force)
++{
++	struct drm_bridge *bridge = xlnx_bridge_enc_find(connector_to_be(connector),
++							 DRM_BRIDGE_OP_DETECT);
++
++	return bridge ? drm_bridge_detect(bridge) : connector_status_unknown;
++}
++
++static int xlnx_bridge_enc_get_modes(struct drm_connector *connector)
++{
++	struct xlnx_bridge_enc *be = connector_to_be(connector);
++	struct drm_bridge *bridge = xlnx_bridge_enc_find(be, DRM_BRIDGE_OP_EDID);
++	struct drm_device *drm = connector->dev;
++	const struct drm_edid *drm_edid = NULL;
++	struct drm_display_mode *mode, *m;
++	bool preferred = false;
++	int count = 0;
++	int vic;
++
++	if (bridge)
++		drm_edid = drm_bridge_edid_read(bridge, connector);
++	drm_edid_connector_update(connector, drm_edid);
++	if (drm_edid)
++		count = drm_edid_connector_add_modes(connector);
++	drm_edid_free(drm_edid);
++
++	if (!be->fixed_khz)
++		return count;
++
++	/* the sink's own modes with the fixed pixel clock come first */
++	list_for_each_entry(m, &connector->probed_modes, head)
++		if (xlnx_bridge_enc_clock_ok(be, m->clock) && (m->type & DRM_MODE_TYPE_PREFERRED))
++			preferred = true;
++
++	for (vic = 1; vic <= XLNX_BRIDGE_ENC_MAX_VIC; vic++) {
++		bool dup = false;
++
++		mode = drm_display_mode_from_cea_vic(drm, vic);
++		if (!mode)
++			continue;
++		if (!xlnx_bridge_enc_clock_ok(be, mode->clock) ||
++		    (mode->flags & DRM_MODE_FLAG_INTERLACE)) {
++			drm_mode_destroy(drm, mode);
++			continue;
++		}
++		list_for_each_entry(m, &connector->probed_modes, head)
++			if (drm_mode_match(m, mode, DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_FLAGS))
++				dup = true;
++		if (dup) {
++			drm_mode_destroy(drm, mode);
++			continue;
++		}
++		mode->type |= DRM_MODE_TYPE_DRIVER;
++		if (!preferred) {
++			/* the lowest VIC: 1080p60 for 148.5 MHz */
++			mode->type |= DRM_MODE_TYPE_PREFERRED;
++			preferred = true;
++		}
++		drm_mode_probed_add(connector, mode);
++		count++;
++	}
++	return count;
++}
++
++static enum drm_mode_status
++xlnx_bridge_enc_mode_valid(struct drm_connector *connector, struct drm_display_mode *mode)
++{
++	return xlnx_bridge_enc_clock_ok(connector_to_be(connector), mode->clock) ?
++	       MODE_OK : MODE_CLOCK_RANGE;
++}
++
++static const struct drm_connector_funcs xlnx_bridge_enc_connector_funcs = {
++	.detect = xlnx_bridge_enc_detect,
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.destroy = drm_connector_cleanup,
++	.reset = drm_atomic_helper_connector_reset,
++	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++static const struct drm_connector_helper_funcs xlnx_bridge_enc_connector_helper_funcs = {
++	.get_modes = xlnx_bridge_enc_get_modes,
++	.mode_valid = xlnx_bridge_enc_mode_valid,
++};
++
++static void xlnx_bridge_enc_hpd(void *data, enum drm_connector_status status)
++{
++	struct xlnx_bridge_enc *be = data;
++
++	drm_kms_helper_hotplug_event(be->connector.dev);
++}
++
++static int xlnx_bridge_enc_connector_init(struct xlnx_bridge_enc *be, struct drm_device *drm)
++{
++	struct drm_connector *connector = &be->connector;
++	struct drm_bridge *hpd = xlnx_bridge_enc_find(be, DRM_BRIDGE_OP_HPD);
++	int ret;
++
++	ret = drm_connector_init(drm, connector, &xlnx_bridge_enc_connector_funcs,
++				 DRM_MODE_CONNECTOR_HDMIA);
++	if (ret)
++		return ret;
++	drm_connector_helper_add(connector, &xlnx_bridge_enc_connector_helper_funcs);
++
++	/* without a hot plug interrupt (adv7511 without "interrupts") the core polls */
++	if (hpd) {
++		connector->polled = DRM_CONNECTOR_POLL_HPD;
++		drm_bridge_hpd_enable(hpd, xlnx_bridge_enc_hpd, be);
++	} else {
++		connector->polled = DRM_CONNECTOR_POLL_CONNECT | DRM_CONNECTOR_POLL_DISCONNECT;
++	}
++
++	ret = drm_connector_attach_encoder(connector, &be->encoder);
++	if (ret)
++		drm_connector_cleanup(connector);
++	return ret;
++}
++
++static int xlnx_bridge_enc_bind(struct device *dev, struct device *master, void *data)
++{
++	struct xlnx_bridge_enc *be = dev_get_drvdata(dev);
++	struct drm_device *drm = data;
++	int ret;
++
++	/* the Xilinx CRTCs do not all fill crtc->port: fall back to every CRTC so far */
++	be->encoder.possible_crtcs = drm_of_find_possible_crtcs(drm, dev->of_node);
++	if (!be->encoder.possible_crtcs)
++		be->encoder.possible_crtcs = GENMASK(drm->mode_config.num_crtc - 1, 0);
++
++	ret = drm_simple_encoder_init(drm, &be->encoder, DRM_MODE_ENCODER_TMDS);
++	if (ret)
++		return ret;
++
++	/* without a fixed pixel clock or a range the bridge (adv7511) brings its own
++	 * connector */
++	ret = drm_bridge_attach(&be->encoder, be->bridge, NULL,
++				xlnx_bridge_enc_own_connector(be) ?
++				DRM_BRIDGE_ATTACH_NO_CONNECTOR : 0);
++	if (ret) {
++		dev_err(dev, "failed to attach the bridge: %d\n", ret);
++		goto err_encoder;
++	}
++
++	if (xlnx_bridge_enc_own_connector(be)) {
++		ret = xlnx_bridge_enc_connector_init(be, drm);
++		if (ret) {
++			dev_err(dev, "failed to create the connector: %d\n", ret);
++			goto err_encoder;
++		}
++		if (be->fixed_khz)
++			dev_info(dev, "fixed pixel clock %lu kHz\n", be->fixed_khz);
++		else
++			dev_info(dev, "pixel clock %u-%u kHz\n", be->range_khz[0], be->range_khz[1]);
++	}
++	return 0;
++
++err_encoder:
++	drm_encoder_cleanup(&be->encoder);
++	return ret;
++}
++
++static void xlnx_bridge_enc_unbind(struct device *dev, struct device *master, void *data)
++{
++	struct xlnx_bridge_enc *be = dev_get_drvdata(dev);
++	struct drm_bridge *hpd = xlnx_bridge_enc_find(be, DRM_BRIDGE_OP_HPD);
++
++	if (xlnx_bridge_enc_own_connector(be)) {
++		if (hpd)
++			drm_bridge_hpd_disable(hpd);
++		drm_connector_cleanup(&be->connector);
++	}
++	drm_encoder_cleanup(&be->encoder);
++}
++
++static const struct component_ops xlnx_bridge_enc_component_ops = {
++	.bind = xlnx_bridge_enc_bind,
++	.unbind = xlnx_bridge_enc_unbind,
++};
++
++static int xlnx_bridge_enc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct xlnx_bridge_enc *be;
++	struct clk *clk;
++	int ret;
++
++	be = devm_kzalloc(dev, sizeof(*be), GFP_KERNEL);
++	if (!be)
++		return -ENOMEM;
++
++	ret = drm_of_find_panel_or_bridge(dev->of_node, 1, 0, NULL, &be->bridge);
++	if (ret)
++		return dev_err_probe(dev, ret, "no bridge on port 1\n");
++
++	clk = devm_clk_get_optional(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "no pixel clock\n");
++	if (clk)
++		be->fixed_khz = clk_get_rate(clk) / 1000;
++	else if (!of_property_read_u32_array(dev->of_node, "konstantin,pixel-clock-range-khz",
++					     be->range_khz, 2) &&
++		 be->range_khz[0] > be->range_khz[1])
++		return dev_err_probe(dev, -EINVAL, "invalid pixel clock range\n");
++
++	platform_set_drvdata(pdev, be);
++	return component_add(dev, &xlnx_bridge_enc_component_ops);
++}
++
++static void xlnx_bridge_enc_remove(struct platform_device *pdev)
++{
++	component_del(&pdev->dev, &xlnx_bridge_enc_component_ops);
++}
++
++static const struct of_device_id xlnx_bridge_enc_of_match[] = {
++	{ .compatible = "konstantin,drm-bridge-encoder" },
++	{ /* end of table */ },
++};
++MODULE_DEVICE_TABLE(of, xlnx_bridge_enc_of_match);
++
++static struct platform_driver xlnx_bridge_enc_driver = {
++	.probe = xlnx_bridge_enc_probe,
++	.remove = xlnx_bridge_enc_remove,
++	.driver = {
++		.name = "xlnx-bridge-enc",
++		.of_match_table = xlnx_bridge_enc_of_match,
++	},
++};
++module_platform_driver(xlnx_bridge_enc_driver);
++
++MODULE_AUTHOR("Konstantin Schmidt");
++MODULE_DESCRIPTION("Xilinx DRM encoder component for an external DRM bridge");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/gpu/drm/xlnx/xlnx_drv.c b/drivers/gpu/drm/xlnx/xlnx_drv.c
+index f4aaf2df1..966a868c9 100644
+--- a/drivers/gpu/drm/xlnx/xlnx_drv.c
++++ b/drivers/gpu/drm/xlnx/xlnx_drv.c
+@@ -325,6 +325,7 @@ static const char * const xlnx_compatible_components_list[] = {
+ 	"xlnx,vpss-scaler-2.2",
+ 	"xlnx,sdi-tx",
+ 	"xlnx,bridge-v-tc-6.1",
++	"konstantin,drm-bridge-encoder",
+ };
+ 
+ static bool xlnx_check_compatible_component(struct device_node *node)

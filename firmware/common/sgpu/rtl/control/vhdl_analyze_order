@@ -1,0 +1,2 @@
+# Analysis order of rtl/control. One VHDL file per line, relative to this directory.
+sgpu_axil_regs.vhd

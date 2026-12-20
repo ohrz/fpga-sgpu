@@ -1,0 +1,11 @@
+fpga-sgpu, Copyright (c) 2021-2026 OHRZ (Konstantin Schmidt)
+
+Hardware (VHDL, test benches, constraints, Tcl of the designs):
+  SPDX-License-Identifier: CERN-OHL-S-2.0       LICENSES/CERN-OHL-S-2.0.txt
+
+Software, build flow, documents and images:
+  SPDX-License-Identifier: GPL-2.0-or-later     LICENSES/GPL-2.0.txt
+
+LICENSES/README.md has the list of the paths and the parts of other projects.
+
+There is NO WARRANTY, to the extent permitted by law.

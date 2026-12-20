@@ -1,0 +1,10 @@
+# Analysis order of rtl/lib. One VHDL file per line, relative to this directory.
+cc_vector.vhd
+sgpu_fifo.vhd
+sgpu_div_r4.vhd
+sgpu_div_r4g.vhd
+sgpu_div_recip_planes.vhd
+sgpu_div_ring.vhd
+sgpu_bram_fifo.vhd
+sgpu_skid.vhd
+sgpu_reg_slice.vhd

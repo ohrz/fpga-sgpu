@@ -1,1 +1,75 @@
 # fpga-sgpu
+
+The SGPU is a small 3D graphics processor for FPGAs, written in VHDL. It draws OpenGL ES 1.1 scenes at 1920 × 1080 and
+60 frames per second on a Zynq-7020. It has **no frame buffer and no textures**: it renders each line a short time before
+the display needs it.
+
+| | |
+|---|---|
+| ![voxel](doc/img/show-voxel.gif)<br>**voxel**: islands of cubes by day and by night | ![space](doc/img/show-space.gif)<br>**space**: a station over a planet with rings, up to 67,000 triangles |
+| ![clock](doc/img/show-clock.gif)<br>**clock**: a clockwork with a mirror floor | ![crystal](doc/img/show-crystal.gif)<br>**crystal**: a cave with a lake and seven moving lights |
+| ![race](doc/img/show-race.gif)<br>**race**: hover racers at dusk, with a rear view mirror | |
+
+The pictures are recordings of the HDMI output of a Zybo Z7-20. All five scenes run at 60 fps. Each scene is an
+OpenGL ES 1.1 program ([source](firmware/common/sgpu/sw/gltests)), and the same source also runs on a PC.
+
+> **Made with AI, based on experience.** An AI coding assistant (Claude, Anthropic) helped to write the code and the
+> documents. The experience and the expertise of 25 years of FPGA development went into this project.
+
+## Functions
+
+- Transform and light in hardware: 8 lights, specular, spot, two-sided, fog
+- Flat and Gouraud triangles, Z16 depth test, 8-bit stencil, all blend factors, logic operations, scissor, polygon offset
+- 8 pixels for each clock at 150 MHz. An overload drops graphics and never stops the video
+- The driver `sgpuGL` has the OpenGL ES 1.1 and EGL 1.4 calls. The CPU does what the bitstream cannot do
+- Each function is a generic. The core has no vendor primitives
+- A C model gives the same result as the hardware, bit for bit
+
+```
+ OpenGL ES program -> sgpuGL (CPU) -> lists in DDR memory
+                                         |
+   transform, light -> sort -> triangle setup -> line walker -> fill unit -> line buffer -> HDMI
+```
+
+## Boards
+
+| Board | FPGA | Status |
+|---|---|---|
+| Digilent Zybo Z7-20 | XC7Z020-1 | 1080p60, core 150 MHz: 42,442 LUT, 139 BRAM36, 209 DSP. **The timing is not met** (worst slack −0.219 ns): tested on one board |
+
+[PORTING.md](doc/PORTING.md) tells how to add a board.
+
+## Build
+
+Vivado 2025.2 on Ubuntu 24.04. The packages are in [BUILD.md](doc/BUILD.md).
+
+    source /opt/Xilinx/2025.2/Vivado/settings64.sh
+    PLATFORM=zybo-z7-20 make image                                # bitstream, U-Boot, Linux, Ubuntu, SD card image
+    PLATFORM=zybo-z7-20 FLOW=rootfs SDCARD=/dev/sdX make write    # erases the card
+
+The board starts the scenes at power-on. To run the tests without a board and without Vivado:
+
+    make test
+
+## Documents
+
+| Document | Content |
+|---|---|
+| [BUILD.md](doc/BUILD.md) | packages, build steps, use of the board, tests |
+| [PORTING.md](doc/PORTING.md) | a new board |
+| [OPTIONS.md](doc/OPTIONS.md) | the generics of the core |
+| [PERFORMANCE.md](doc/PERFORMANCE.md) | area, timing, frame rates |
+| [ARCHITECTURE.md](doc/ARCHITECTURE.md) | the hardware, the list format, the registers |
+| [GL_PROFILE.md](doc/GL_PROFILE.md) | the OpenGL ES profile and the driver |
+
+## License
+
+Open source with copyleft: the hardware (VHDL, constraints, Tcl) has the license
+[CERN-OHL-S-2.0](LICENSES/CERN-OHL-S-2.0.txt), the software and the build flow have the license
+[GPL-2.0-or-later](LICENSES/GPL-2.0.txt). If you give a product with this design to other persons, you must also give them
+its complete source under the same license. For use in a closed product, ask the author for a different license.
+Details and parts of other projects: [LICENSES](LICENSES/README.md).
+
+This is a hobby project without warranty. It has no connection to Khronos, AMD or Digilent. OpenGL® is a
+registered trademark of Hewlett Packard Enterprise, used by permission by Khronos. The SGPU has a subset of the OpenGL ES
+1.1 functions. It did not go through the Khronos conformance process and is not a conformant implementation.

@@ -1,0 +1,3 @@
+# Kernel arguments of the Zybo Z7-20, read by boot.scr. Edit this file on the FAT partition of the card.
+# cma: frame buffer memory. video: the HDMI mode at the start of Linux (the design takes 120 to 148.5 MHz).
+bootargs=console=tty0 console=ttyPS0,115200 root=/dev/mmcblk0p2 rw rootwait cpuidle.off=1 cma=256M uio_pdrv_genirq.of_id=generic-uio net.ifnames=0 video=HDMI-A-1:1920x1080@60

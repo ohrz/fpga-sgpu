@@ -1,0 +1,4 @@
+# Analysis order of rtl/video. One VHDL file per line, relative to this directory.
+sgpu_video_timing.vhd
+sgpu_hud_overlay.vhd
+sgpu_pattern_gen.vhd

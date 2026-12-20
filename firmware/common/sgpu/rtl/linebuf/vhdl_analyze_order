@@ -1,0 +1,4 @@
+# Analysis order of rtl/linebuf. One VHDL file per line, relative to this directory.
+sgpu_lb_ram.vhd
+sgpu_line_buffer.vhd
+sgpu_zbuf.vhd

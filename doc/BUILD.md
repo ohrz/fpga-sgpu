@@ -1,0 +1,57 @@
+# Build
+
+## Host
+
+Ubuntu 24.04 (x86-64), about 10 GB of free disk space (without Vivado).
+
+- Vivado and Vitis 2025.2. The flows use the compilers of Vitis.
+- For the kernel, U-Boot and the image:
+
+      sudo apt install build-essential bc bison flex libssl-dev libgnutls28-dev libelf-dev device-tree-compiler \
+          u-boot-tools debhelper rsync kmod cpio git debootstrap qemu-user-static binfmt-support \
+          mtools dosfstools e2fsprogs fdisk
+- For the simulation: [NVC](https://github.com/nickg/nvc) or [GHDL](https://github.com/ghdl/ghdl).
+
+## SD card image
+
+    source /opt/Xilinx/2025.2/Vivado/settings64.sh
+    PLATFORM=zybo-z7-20 make image
+    PLATFORM=zybo-z7-20 FLOW=rootfs SDCARD=/dev/sdX make write
+
+`make image` does all steps and continues after the last complete step. The root file system and the image use `sudo`.
+`make write` erases the card.
+
+| Step | Command (with `PLATFORM=<board>`) | Result in `firmware/build/<board>/` |
+|---|---|---|
+| 1 | `FLOW=vivado make setup`, `create`, `build`, `xsa-export` | `2025.2/hw/bins/<design>.bit`, `.bit.bin`, `.xsa` |
+| 2 | `FLOW=uboot make build` | `2025.2/u-boot-xlnx/u-boot.elf` |
+| 3 | `FLOW=kernel make build` | `2025.2/kernel/`: kernel, device tree, packages |
+| 4 | `FLOW=sgpu make package` | `sgpu-rootfs.tgz`: driver, scenes, demo service |
+| 5 | `FLOW=boot make copy` | `2025.2/boot/`: `BOOT.bin` and the files of the FAT partition |
+| 6 | `FLOW=rootfs make build` | `ubuntu24.04-console-rootfs/` |
+| 7 | `FLOW=rootfs make image` | `fpga-sgpu-<board>.img` |
+
+`FLOW=<flow> make help` shows the actions and the variables of a flow. `firmware/common/checkouts.txt` has the external
+sources.
+
+## On the board
+
+- The board starts the show scenes on the HDMI output. Stop them with `sudo systemctl stop sgpu-demo`, switch them off with
+  `sudo systemctl disable sgpu-demo`.
+- Log in on the serial console (115200 baud) or with SSH (DHCP): user `fpga`, password `fpga`. The user can use `sudo`.
+  **Change the password before you connect the board to an open network**, or set `ROOTFS_PASSWORD` for the build.
+- For SSH as `root` with a key, copy the public key to the file `authorized_keys` on the FAT partition.
+- Start a scene: `sudo hdmi-mode.py start`, then `sudo sgpu_gltest -m space -l 3 -i`. `sgpu_gltest -L` lists the scenes.
+
+## Tests
+
+`make test` needs no board and no Vivado. It does the checks of the scripts, the links of the documents, the checks of the
+driver and all test benches.
+
+    sh firmware/common/sgpu/sw/build.sh host check gltest      # driver and C models
+    make -C firmware/common/sgpu test-unit                     # test benches (NVC; SIM=ghdl: GHDL)
+
+The driver can draw a scene on a PC into an image, with the same list format as the hardware:
+
+    SGPU_BACKEND=ref SGPU_REF_SIZE=1920x1080 SGPU_REF_OUT=forest-%d.ppm \
+        firmware/common/sgpu/sw/build-sgpugl/host/sgpu_gltest -m forest -l 1 -n 2

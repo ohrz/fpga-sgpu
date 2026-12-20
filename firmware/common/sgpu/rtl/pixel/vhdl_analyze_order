@@ -1,0 +1,4 @@
+# Analysis order of rtl/pixel. One VHDL file per line, relative to this directory.
+sgpu_blend.vhd
+sgpu_crc32.vhd
+sgpu_pixel_engine.vhd

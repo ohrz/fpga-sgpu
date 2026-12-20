@@ -1,0 +1,20 @@
+# Analysis order of rtl/list. One VHDL file per line, relative to this directory.
+sgpu_list_fetch.vhd
+sgpu_list_expand.vhd
+sgpu_list_sort.vhd
+../xform/sgpu_xf_mul.vhd
+../xform/sgpu_xf_pow.vhd
+../xform/sgpu_xf_norm.vhd
+../xform/sgpu_xf_light_eye.vhd
+../xform/sgpu_xf_atten.vhd
+../xform/sgpu_xf_light_terms.vhd
+../xform/sgpu_xf_light_rgb.vhd
+../xform/sgpu_xf_light_extended.vhd
+../xform/sgpu_xf_spec_pow.vhd
+../xform/sgpu_xf_kram.vhd
+../xform/sgpu_xf_norm_fast.vhd
+../xform/sgpu_xf_light_full.vhd
+../xform/sgpu_xf_light.vhd
+../xform/sgpu_xf_vpass.vhd
+../xform/sgpu_xf_fpass.vhd
+../xform/sgpu_xf_seq.vhd

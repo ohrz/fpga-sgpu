@@ -1,0 +1,13 @@
+diff --git a/drivers/gpu/drm/xlnx/xlnx_fb.c b/drivers/gpu/drm/xlnx/xlnx_fb.c
+index 12959693c..a13bd4602 100644
+--- a/drivers/gpu/drm/xlnx/xlnx_fb.c
++++ b/drivers/gpu/drm/xlnx/xlnx_fb.c
+@@ -242,6 +242,8 @@ static int xlnx_fbdev_create(struct drm_fb_helper *fb_helper,
+ 	offset += fbi->var.yoffset * fb->pitches[0];
+ 
+ 	fbi->screen_base = (char __iomem *)(obj->vaddr + offset);
++	/* system memory (DMA buffer): the sys_* drawing ops warn without this flag */
++	fbi->flags |= FBINFO_VIRTFB;
+ 	fbi->fix.smem_start = (unsigned long)(obj->dma_addr + offset);
+ 	fbi->screen_size = bytes;
+ 	fbi->fix.smem_len = bytes;

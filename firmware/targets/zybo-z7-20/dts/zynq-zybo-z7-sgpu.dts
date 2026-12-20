@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * Zybo Z7-20 with the design zybo-z7-20_sgpu in the PL: the board device tree plus the PL devices.
+ * Addresses and interrupts: scripts/2025.2/zybo-z7-20_sgpu.tcl.
+ *
+ * HDMI output: frame buffer read -> VTC -> video out -> SGPU -> rgb2dvi. Linux uses the Xilinx DRM
+ *   "xlnx,pl-disp" with an encoder component (konstantin,drm-bridge-encoder, patch 0001) and an
+ *   hdmi-connector (EDID over the AXI IIC, hot plug detect on a GPIO). The VTC bridge sets the pixel
+ *   clock of each mode through the clocking wizard (patch 0003). rgb2dvi takes 120 MHz and more, the
+ *   design is timed for 148.5 MHz: modes of 120 to 148.5 MHz (1080p60).
+ * SGPU: UIO device (uio_pdrv_genirq.of_id=generic-uio in the kernel arguments). UIO map 0 is the
+ *   registers, map 1 is 160 MiB of DDR that Linux does not use: display lists, sort buffers and vertex
+ *   records of sgpuGL. The interrupt is IRQ_F2P[5] = SPI 34.
+ * The core clock (150 MHz) comes from a PLL in the PL: a fixed clock for Linux.
+ */
+#include "zynq-zybo-z7.dts"
+
+/ {
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		sgpu_lists: sgpu-lists@36000000 {
+			reg = <0x36000000 0x0a000000>;
+			no-map;
+		};
+	};
+
+	video_clk: video-clk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <150000000>;
+	};
+
+	amba_pl: amba_pl {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		compatible = "simple-bus";
+		ranges;
+
+		/* ---- HDMI output */
+		hdmi_tx_clk: clock-controller@43c10000 {
+			compatible = "xlnx,clocking-wizard-v6.0";
+			reg = <0x43c10000 0x10000>;
+			#clock-cells = <1>;
+			clocks = <&clkc 15>, <&clkc 15>;
+			clock-names = "clk_in1", "s_axi_aclk";
+			xlnx,nr-outputs = <1>;
+			/* XC7Z020-1 MMCME2: VCO 600-1200 MHz, CLKFBOUT_MULT up to 64 (DS187) */
+			konstantin,vco-range-hz = /bits/ 64 <600000000 1200000000>;
+			konstantin,mult-max = <64>;
+		};
+
+		hdmi_tx_fb_gpio: gpio@41200000 {
+			compatible = "xlnx,xps-gpio-1.00.a";
+			reg = <0x41200000 0x10000>;
+			#gpio-cells = <2>;
+			gpio-controller;
+			xlnx,gpio-width = <1>;
+			xlnx,dout-default = <0>;
+			xlnx,tri-default = <0>;
+			clocks = <&clkc 15>;
+		};
+
+		hdmi_tx_fb: dma@43000000 {
+			compatible = "xlnx,v-frmbuf-rd-v3.0";
+			reg = <0x43000000 0x10000>;
+			#dma-cells = <1>;
+			interrupt-parent = <&intc>;
+			interrupts = <0 30 4>;
+			reset-gpios = <&hdmi_tx_fb_gpio 0 GPIO_ACTIVE_LOW>;
+			clocks = <&video_clk>;
+			clock-names = "ap_clk";
+			xlnx,dma-addr-width = <32>;
+			xlnx,dma-align = <8>;
+			xlnx,max-width = <1920>;
+			xlnx,max-height = <1200>;
+			xlnx,pixels-per-clock = <1>;
+			xlnx,vid-formats = "xrgb8888", "xbgr8888", "rgb888", "bgr888";
+		};
+
+		hdmi_tx_vtc: vtc@43c00000 {
+			compatible = "xlnx,bridge-v-tc-6.1";
+			reg = <0x43c00000 0x10000>;
+			clocks = <&clkc 15>, <&hdmi_tx_clk 0>;
+			clock-names = "s_axi_aclk", "clk";
+			xlnx,pixels-per-clock = <1>;
+		};
+
+		hdmi_tx_disp: hdmi-tx-display {
+			compatible = "xlnx,pl-disp";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			dmas = <&hdmi_tx_fb 0>;
+			dma-names = "dma0";
+			xlnx,vformat = "RG24";
+			xlnx,bridge = <&hdmi_tx_vtc>;
+			port@0 {
+				reg = <0>;
+				hdmi_tx_disp_out: endpoint {
+					remote-endpoint = <&hdmi_tx_enc_in>;
+				};
+			};
+		};
+
+		hdmi_tx_enc: hdmi-tx-encoder {
+			compatible = "konstantin,drm-bridge-encoder";
+			/* rgb2dvi kClkRange 1 (120-240 MHz), timed at 148.5 MHz */
+			konstantin,pixel-clock-range-khz = <120000 148500>;
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+				port@0 {
+					reg = <0>;
+					hdmi_tx_enc_in: endpoint {
+						remote-endpoint = <&hdmi_tx_disp_out>;
+					};
+				};
+				port@1 {
+					reg = <1>;
+					hdmi_tx_enc_out: endpoint {
+						remote-endpoint = <&hdmi_tx_conn_in>;
+					};
+				};
+			};
+		};
+
+		hdmi_tx_iic: i2c@41600000 {
+			compatible = "xlnx,axi-iic-2.1", "xlnx,xps-iic-2.00.a";
+			reg = <0x41600000 0x10000>;
+			interrupt-parent = <&intc>;
+			interrupts = <0 32 4>;
+			clocks = <&clkc 15>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		/* line 0 is not used; line 1: hot plug detect of the monitor (input) */
+		hdmi_ctrl_gpio: gpio@41220000 {
+			compatible = "xlnx,xps-gpio-1.00.a";
+			reg = <0x41220000 0x10000>;
+			#gpio-cells = <2>;
+			gpio-controller;
+			xlnx,gpio-width = <1>;
+			xlnx,dout-default = <1>;
+			xlnx,tri-default = <0>;
+			xlnx,is-dual = <1>;
+			xlnx,gpio2-width = <2>;
+			xlnx,all-inputs-2 = <1>;
+			xlnx,tri-default-2 = <0xffffffff>;
+			clocks = <&clkc 15>;
+		};
+
+		/* ---- SGPU */
+		sgpu: sgpu@43c30000 {
+			compatible = "generic-uio";
+			reg = <0x43c30000 0x10000>, <0x36000000 0x0a000000>;
+			interrupt-parent = <&intc>;
+			interrupts = <0 34 4>;
+		};
+	};
+
+	hdmi_tx_conn: connector {
+		compatible = "hdmi-connector";
+		label = "hdmi-out";
+		type = "a";
+		ddc-i2c-bus = <&hdmi_tx_iic>;
+		hpd-gpios = <&hdmi_ctrl_gpio 1 GPIO_ACTIVE_HIGH>;
+		port {
+			hdmi_tx_conn_in: endpoint {
+				remote-endpoint = <&hdmi_tx_enc_out>;
+			};
+		};
+	};
+};

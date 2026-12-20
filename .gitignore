@@ -1,0 +1,14 @@
+_Checkouts/
+firmware/build/
+firmware/common/sgpu/sim/
+firmware/common/sgpu/sw/build-sgpugl/
+
+# Vivado
+.Xil/
+*.jou
+*.log
+*.str
+
+# editor backups, python
+*~
+__pycache__/

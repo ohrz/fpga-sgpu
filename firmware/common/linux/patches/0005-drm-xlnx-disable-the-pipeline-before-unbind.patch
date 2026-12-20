@@ -1,0 +1,16 @@
+diff --git a/drivers/gpu/drm/xlnx/xlnx_drv.c b/drivers/gpu/drm/xlnx/xlnx_drv.c
+--- a/drivers/gpu/drm/xlnx/xlnx_drv.c
++++ b/drivers/gpu/drm/xlnx/xlnx_drv.c
+@@ -284,6 +284,12 @@
+ 	struct drm_device *drm = xlnx_drm->drm;
+ 
+ 	drm_dev_unregister(drm);
++	/*
++	 * Disable the pipeline before the components go: otherwise the CRTC of an
++	 * active console keeps its vblank enabled and drm_dev_put warns in
++	 * drm_vblank_init_release at every shutdown/reboot.
++	 */
++	drm_atomic_helper_shutdown(drm);
+ 	component_unbind_all(&xlnx_drm->master->dev, drm);
+ 	if (xlnx_drm->fb) {
+ 		xlnx_fb_fini(xlnx_drm->fb);

@@ -1,0 +1,5 @@
+# Analysis order of rtl/pkg. One VHDL file per line, relative to this directory.
+sgpu_pkg.vhd
+sgpu_list_pkg.vhd
+../xform/sgpu_xf_pkg.vhd
+../xform/sgpu_xf_fogtab_pkg.vhd

@@ -1,0 +1,44 @@
+diff --git a/drivers/gpu/drm/xlnx/xlnx_pl_disp.c b/drivers/gpu/drm/xlnx/xlnx_pl_disp.c
+index 62b2ce03b..663ae625a 100644
+--- a/drivers/gpu/drm/xlnx/xlnx_pl_disp.c
++++ b/drivers/gpu/drm/xlnx/xlnx_pl_disp.c
+@@ -588,10 +588,9 @@ static int xlnx_pl_disp_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	dma_chan = of_dma_request_slave_channel(dev->of_node, "dma0");
+-	if (IS_ERR_OR_NULL(dma_chan)) {
+-		dev_err(dev, "failed to request dma channel\n");
+-		return PTR_ERR(dma_chan);
+-	}
++	if (IS_ERR_OR_NULL(dma_chan))
++		return dev_err_probe(dev, dma_chan ? PTR_ERR(dma_chan) : -ENODEV,
++				     "failed to request dma channel\n");
+ 
+ 	xlnx_dma_chan = devm_kzalloc(dev, sizeof(*xlnx_dma_chan), GFP_KERNEL);
+ 	if (!xlnx_dma_chan)
+diff --git a/drivers/media/platform/xilinx/xilinx-vipp.c b/drivers/media/platform/xilinx/xilinx-vipp.c
+index 1a11fb8fa..75e1581f0 100644
+--- a/drivers/media/platform/xilinx/xilinx-vipp.c
++++ b/drivers/media/platform/xilinx/xilinx-vipp.c
+@@ -646,10 +646,8 @@ static int xvip_graph_dma_init_one(struct xvip_composite_device *xdev,
+ 		return -ENOMEM;
+ 
+ 	ret = xvip_dma_init(xdev, dma, type, index);
+-	if (ret < 0) {
+-		dev_err(xdev->dev, "%pOF initialization failed\n", node);
+-		return ret;
+-	}
++	if (ret < 0)
++		return dev_err_probe(xdev->dev, ret, "%pOF initialization failed\n", node);
+ 
+ 	list_add_tail(&dma->list, &xdev->dmas);
+ 
+@@ -710,7 +708,7 @@ static int xvip_graph_init(struct xvip_composite_device *xdev)
+ 	/* Init the DMA channels. */
+ 	ret = xvip_graph_dma_init(xdev);
+ 	if (ret < 0) {
+-		dev_err(xdev->dev, "DMA initialization failed\n");
++		dev_err_probe(xdev->dev, ret, "DMA initialization failed\n");
+ 		goto done;
+ 	}
+ 

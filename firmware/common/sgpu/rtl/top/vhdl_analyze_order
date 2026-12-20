@@ -1,0 +1,3 @@
+# Analysis order of rtl/top. One VHDL file per line, relative to this directory.
+sgpu_axi_rd_share.vhd
+sgpu_core.vhd

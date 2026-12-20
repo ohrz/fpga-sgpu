@@ -1,0 +1,2 @@
+# Analysis order of tb/pkg. One VHDL file per line, relative to this directory.
+sgpu_tb_pkg.vhd
