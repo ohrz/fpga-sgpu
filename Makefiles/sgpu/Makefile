@@ -22,19 +22,24 @@ help::
 	@echo 'FLOW=sgpu: driver sgpuGL and OpenGL scenes for the board'
 	@echo ''
 	@echo '  PLATFORM=<board> FLOW=sgpu make <action>'
-	@echo '    build     libsgpugl.a and sgpu_gltest in firmware/build/<board>/sgpu'
+	@echo '    build     libsgpugl.a, and the static programs in firmware/build/<board>/sgpu/bin'
 	@echo '    package   firmware/build/<board>/sgpu-rootfs.tgz: the scenes, the scripts and the demo service'
 	@echo '    clean     remove firmware/build/<board>/sgpu'
 	@echo '  boards: $(SUPPORTED_PLATFORMS)'
 
 build:
-	G=$(SGPU_CROSS_COMPILE)gcc ARM_CPU="$(SGPU_ARM_CPU)" OUT=$(abspath $(SGPU_OUT)) firmware/common/sgpu/sw/build.sh $(if $(filter arm64,$(KERNEL_ARCH)),arm64,arm) lib gltest
+	G=$(SGPU_CROSS_COMPILE)gcc ARM_CPU="$(SGPU_ARM_CPU)" OUT=$(abspath $(SGPU_OUT)) STATIC=1 firmware/common/sgpu/sw/build.sh $(if $(filter arm64,$(KERNEL_ARCH)),arm64,arm) lib gltest
+	for f in $(SGPU_BOARD_PROGRAMS); do $(SGPU_CROSS_COMPILE)gcc -O2 -Wall -Wextra $(SGPU_ARM_CPU) -static		\
+		firmware/targets/$(PLATFORM)/$$f -o $(SGPU_OUT)/$$(basename $$f .c) || exit 1; done
+	mkdir -p $(SGPU_OUT)/bin
+	for f in sgpu_gltest $(basename $(notdir $(SGPU_BOARD_PROGRAMS))); do	\
+		$(SGPU_CROSS_COMPILE)strip -o $(SGPU_OUT)/bin/$$f $(SGPU_OUT)/$$f || exit 1; done
 
 package: build
 	rm -rf $(SGPU_ROOT)
 	mkdir -p $(SGPU_ROOT)/usr/local/bin
 	for d in $(SGPU_OVERLAYS); do cp -r $$d/. $(SGPU_ROOT)/; done
-	$(SGPU_CROSS_COMPILE)strip -o $(SGPU_ROOT)/usr/local/bin/sgpu_gltest $(SGPU_OUT)/sgpu_gltest
+	cp $(SGPU_OUT)/bin/* $(SGPU_ROOT)/usr/local/bin/
 	tar -czf $(STAGE)/sgpu-rootfs.tgz --owner=0 --group=0 -C $(SGPU_ROOT) .
 
 clean:

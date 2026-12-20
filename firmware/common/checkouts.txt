@@ -7,6 +7,7 @@
 #   options  shallow (--depth 1), submodules (--recursive), or -
 #
 # vivado-library: rgb2dvi (HDMI output of the Zybo). soc-prebuilt-firmware: FSBL, PMU firmware, TF-A and
-# U-Boot of the ZynqMP boards.
+# U-Boot of the ZynqMP boards. busybox: the shell and init of the demo image.
 vivado-library         https://github.com/Digilent/vivado-library.git      master                 f4613fff005b098065fd5d619a2b88e55720a423  -
 soc-prebuilt-firmware  https://github.com/Xilinx/soc-prebuilt-firmware     xlnx_rel_v$VIVADO_VER  -                                         shallow
+busybox                https://git.busybox.net/busybox                     -                      1_36_1                                    shallow

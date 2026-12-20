@@ -8,13 +8,16 @@
 #-----------------------------------------------------------------------------
 
 # the flows that this board has
-PLATFORM_FLOWS			:= vivado sgpu kernel uboot boot rootfs
+PLATFORM_FLOWS			:= vivado sgpu kernel uboot boot demo rootfs
 # zynq (Zynq-7000) or zynqmp (Zynq UltraScale+)
 PLATFORM_ARCH			:= zynq
 
 # vivado: IP sources of firmware/common/checkouts.txt, options of the XSA export
 VIVADO_SETUP_CHECKOUTS	:=
 VIVADO_XSA_EXPORT_ARGS	:= --fixed
+
+# sgpu: more programs of the board, for example for the video mode
+SGPU_BOARD_PROGRAMS		:=
 
 # kernel: device tree of the kernel configuration, the one that boots, and the files for the kernel tree
 KERNEL_XILINX_DEVICE_TREE :=

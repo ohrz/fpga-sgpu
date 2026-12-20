@@ -1,0 +1,4 @@
+::sysinit:/etc/rcS
+::once:/usr/local/bin/sgpu-demo > /var/log/demo.log 2>&1
+::respawn:/bin/cttyhack /bin/sh -l
+::ctrlaltdel:/sbin/reboot

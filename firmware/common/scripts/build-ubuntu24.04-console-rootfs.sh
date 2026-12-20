@@ -6,7 +6,7 @@
 # kernel of FLOW=kernel make build) and sgpu-rootfs.tgz (FLOW=sgpu make package).  No questions; the passwords
 # are set afterwards by create-ubuntu-rootfs.sh (chpasswd).
 #
-# systemd, SSH, DHCP (systemd-networkd), time sync and python3 (hdmi-mode.py).  Locale C.UTF-8, time zone UTC.
+# systemd, SSH, DHCP (systemd-networkd) and time sync.  Locale C.UTF-8, time zone UTC.
 
 set -euo pipefail
 
@@ -37,7 +37,7 @@ apt-get upgrade -y
 #### Packages, in one go: systemd-resolved replaces /etc/resolv.conf, apt has no DNS afterwards
 apt-get install -y \
     adduser systemd-sysv udev kmod dbus openssh-server sudo systemd-resolved systemd-timesyncd \
-    dosfstools python3 \
+    dosfstools \
     nano less iproute2 iputils-ping tzdata ca-certificates
 
 #### More packages (ROOTFS_EXTRA_PACKAGES)

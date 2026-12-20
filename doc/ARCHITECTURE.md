@@ -53,7 +53,7 @@ Design principles:
 |---|---|
 | FPGA | XC7Z020-1 (Zynq-7000), 53200 LUT, 140 BRAM36, 220 DSP48E1 |
 | Processor, OS | 2 × Cortex-A9, Ubuntu 24.04 |
-| Video format | 1920×1080p60, 1 pixel for each clock (`G_PPC` = 1). The design is built for a pixel clock of 148.5 MHz (2200 × 1125). Linux sets 133.32 MHz with a short blanking (2000 × 1111, `hdmi-mode.py`): the serial clock of 742.5 MHz is above the limit of the −1 device |
+| Video format | 1920×1080p60, 1 pixel for each clock (`G_PPC` = 1). The design is built for a pixel clock of 148.5 MHz (2200 × 1125). Linux sets 133.32 MHz with a short blanking (2000 × 1111, `hdmi-mode`): the serial clock of 742.5 MHz is above the limit of the −1 device |
 | Core clock | 150 MHz: registers, list path, geometry, fill |
 | Video source | the Linux DRM display (frame buffer read and VTC in DDR) on the local pixel clock |
 | HDMI output | `rgb2dvi`, TMDS through SelectIO |
@@ -1107,7 +1107,7 @@ No part of the core domain waits for the pixel clock. If the pixel clock stops, 
 |---|---:|---:|---:|
 | 1080p60 (2200 × 1125 pixel clocks at 148.5 MHz) | 14.81 µs | 2222 | 280 pixel clocks = 283 core clocks |
 | 1080p60 with a short blanking (2000 × 1111 at 133.32 MHz, the mode of the Zybo) | 15.00 µs | 2250 | 80 pixel clocks = 90 core clocks |
-| 1080p30 (2200 × 1125 at 74.25 MHz, `hdmi-mode.py start 30`) | 29.63 µs | 4444 | 280 pixel clocks = 566 core clocks |
+| 1080p30 (2200 × 1125 at 74.25 MHz, `hdmi-mode start 30`) | 29.63 µs | 4444 | 280 pixel clocks = 566 core clocks |
 
 The walker, the setup and the fill unit share the line budget. With `G_FOUR_LINES`, a line can use the time that
 the lines before it did not use (section 7.3).

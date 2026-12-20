@@ -40,15 +40,25 @@ OpenGL ES 1.1 program ([source](firmware/common/sgpu/sw/gltests)), and the same 
 
 [PORTING.md](doc/PORTING.md) tells how to add a board.
 
+## Try it
+
+Download the SD card image of the Zybo Z7-20 from [Releases](https://github.com/ohrz/fpga-sgpu/releases) and write it to a card,
+for example with balenaEtcher or Raspberry Pi Imager. On Linux (this erases the card):
+
+    xz -dc fpga-sgpu-demo-zybo-z7-20.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync
+
+Set the jumper JP5 of the Zybo to SD, connect a 1080p60 display to the port HDMI TX and switch the board on. The scenes
+start after some seconds. The image has no network and no password, and it writes nothing to the card.
+
 ## Build
 
 Vivado 2025.2 on Ubuntu 24.04. The packages are in [BUILD.md](doc/BUILD.md).
 
     source /opt/Xilinx/2025.2/Vivado/settings64.sh
-    PLATFORM=zybo-z7-20 make image                                # bitstream, U-Boot, Linux, Ubuntu, SD card image
-    PLATFORM=zybo-z7-20 FLOW=rootfs SDCARD=/dev/sdX make write    # erases the card
+    PLATFORM=zybo-z7-20 make demo-image                           # bitstream, U-Boot, Linux, SD card image with the scenes
+    PLATFORM=zybo-z7-20 FLOW=demo SDCARD=/dev/sdX make write      # erases the card
 
-For the ZCU106, use `PLATFORM=zcu106`. The board starts the scenes at power-on. To run the tests without a board and without Vivado:
+For the ZCU106, use `PLATFORM=zcu106`. `make image` makes an image with Ubuntu and SSH. To run the tests without a board and without Vivado:
 
     make test
 

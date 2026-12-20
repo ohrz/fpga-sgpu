@@ -24,6 +24,8 @@ ROOTFS_ARCH				?= arm64
 # driver and scenes (FLOW=sgpu): CPU options of the compiler
 SGPU_CROSS_COMPILE		?= aarch64-linux-gnu-
 SGPU_ARM_CPU			?= -mcpu=cortex-a53
+# more programs of the board (C files in firmware/targets/<board>)
+SGPU_BOARD_PROGRAMS	?=
 
 # every architecture: derived from the kernel settings of the profile
 BOOT_KERNEL_DTB			?= $(KERNEL_DTB)

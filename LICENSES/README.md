@@ -30,4 +30,4 @@ An AI coding assistant (Claude, Anthropic) helped to write this work.
 ## Not included
 
 The flows download these projects: linux-xlnx, u-boot-xlnx and soc-prebuilt-firmware (AMD), vivado-library (Digilent),
-Ubuntu packages. Their licenses apply to them and to each image that contains them.
+BusyBox, Ubuntu packages. Their licenses apply to them and to each image that contains them.

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Start of the demo image: the system is in memory, the card is not mounted.
+mount -t devtmpfs dev /dev
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t tmpfs run /run
+echo 1 > /proc/sys/kernel/printk

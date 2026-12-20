@@ -12,14 +12,19 @@ Ubuntu 24.04 (x86-64), about 10 GB of free disk space (without Vivado).
           mtools dosfstools e2fsprogs fdisk
 - For the simulation: [NVC](https://github.com/nickg/nvc) or [GHDL](https://github.com/ghdl/ghdl).
 
-## SD card image
+## SD card images
+
+| Image | Content | Command |
+|---|---|---|
+| Demo | Linux in memory, starts the show scenes. No network, no password | `make demo-image` |
+| Ubuntu | Ubuntu 24.04 with SSH and the show scenes | `make image` (uses `sudo`) |
 
     source /opt/Xilinx/2025.2/Vivado/settings64.sh
-    PLATFORM=zybo-z7-20 make image
-    PLATFORM=zybo-z7-20 FLOW=rootfs SDCARD=/dev/sdX make write
+    PLATFORM=zybo-z7-20 make demo-image
+    PLATFORM=zybo-z7-20 FLOW=demo SDCARD=/dev/sdX make write
 
-`make image` does all steps and continues after the last complete step. The root file system and the image use `sudo`.
-`make write` erases the card.
+`make demo-image` and `make image` do all steps and continue after the last complete step. `make write` erases the card
+(`FLOW=rootfs` for the image with Ubuntu).
 
 | Step | Command (with `PLATFORM=<board>`) | Result in `firmware/build/<board>/` |
 |---|---|---|
@@ -28,8 +33,9 @@ Ubuntu 24.04 (x86-64), about 10 GB of free disk space (without Vivado).
 | 3 | `FLOW=kernel make build` | `2025.2/kernel/`: kernel, device tree, packages |
 | 4 | `FLOW=sgpu make package` | `sgpu-rootfs.tgz`: driver, scenes, demo service |
 | 5 | `FLOW=boot make copy` | `2025.2/boot/`: `BOOT.bin` and the files of the FAT partition |
-| 6 | `FLOW=rootfs make build` | `ubuntu24.04-console-rootfs/` |
-| 7 | `FLOW=rootfs make image` | `fpga-sgpu-<board>.img` |
+| Demo | `FLOW=demo make image` | `fpga-sgpu-demo-<board>.img.xz` |
+| Ubuntu | `FLOW=rootfs make build` | `ubuntu24.04-console-rootfs/` |
+| Ubuntu | `FLOW=rootfs make image` | `fpga-sgpu-<board>.img` |
 
 For the ZCU106, use `PLATFORM=zcu106`. FSBL, PMU firmware, TF-A and U-Boot come from
 [soc-prebuilt-firmware](https://github.com/Xilinx/soc-prebuilt-firmware) of AMD, thus `xsa-export` and step 2 are not necessary.
@@ -40,12 +46,16 @@ sources.
 
 ## On the board
 
-- The board starts the show scenes on the HDMI output. Stop them with `sudo systemctl stop sgpu-demo`, switch them off with
-  `sudo systemctl disable sgpu-demo`.
+Both images start the show scenes on the HDMI output. The demo image has a shell on the serial console (115200 baud). The
+system is in memory, thus you can switch the board off at any time.
+
+The image with Ubuntu:
+
+- Stop the scenes with `sudo systemctl stop sgpu-demo`, switch them off with `sudo systemctl disable sgpu-demo`.
 - Log in on the serial console (115200 baud) or with SSH (DHCP): user `fpga`, password `fpga`. The user can use `sudo`.
   **Change the password before you connect the board to an open network**, or set `ROOTFS_PASSWORD` for the build.
 - For SSH as `root` with a key, copy the public key to the file `authorized_keys` on the FAT partition.
-- Start a scene: `sudo hdmi-mode.py start`, then `sudo sgpu_gltest -m space -l 3 -i`. `sgpu_gltest -L` lists the scenes.
+- Start a scene: `sudo hdmi-mode start`, then `sudo sgpu_gltest -m space -l 3 -i`. `sgpu_gltest -L` lists the scenes.
 
 ## Tests
 

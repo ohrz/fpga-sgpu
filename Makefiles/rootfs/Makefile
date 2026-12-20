@@ -57,30 +57,8 @@ build:
 image:
 	firmware/common/scripts/make-sd-image.sh $(IMAGE) $(ROOTFS_DIR) $(IMAGE_FAT_MB) $(IMAGE_FILES)
 
-#-----------------------------------------------------------------------------
-# write the image to a card
-#
-#   PLATFORM=<p> FLOW=rootfs SDCARD=/dev/sdX make write
-#
-#   SDCARD is the whole card (/dev/sdX or /dev/mmcblkN); it must be removable (or
-#   USB/MMC) and must not be mounted. The whole card is overwritten after a confirmation.
-#-----------------------------------------------------------------------------
 write:
-	@$(ECHO) "Write $(IMAGE) to the SD card"
-	@set -e;																\
-	dev="$(SDCARD)";														\
-	if [ -z "$$dev" ]; then echo "ERROR: SDCARD is not set, e.g. SDCARD=/dev/sdX (see lsblk)"; exit 1; fi;	\
-	if [ ! -f "$(IMAGE)" ]; then echo "ERROR: $(IMAGE) not found, run FLOW=rootfs make image first"; exit 1; fi;	\
-	if [ ! -b "$$dev" ]; then echo "ERROR: $$dev is not a block device"; exit 1; fi;	\
-	rm=$$(lsblk -dno RM "$$dev" | tr -d ' '); tran=$$(lsblk -dno TRAN "$$dev" | tr -d ' ');	\
-	case "$$rm/$$tran/$$dev" in 1/*|*/usb/*|*/mmc/*|*/mmcblk*) ;;			\
-		*) echo "ERROR: $$dev is neither removable nor USB/MMC (RM=$$rm TRAN=$$tran)"; exit 1 ;; esac;	\
-	if lsblk -no MOUNTPOINT "$$dev" | grep -q .; then echo "ERROR: $$dev is mounted, unmount it first"; exit 1; fi;	\
-	lsblk -o NAME,SIZE,TRAN,MODEL,FSTYPE,LABEL "$$dev";						\
-	printf "Overwrite the whole card %s with the image of $(PLATFORM)? [y/N] " "$$dev"; read answer;	\
-	[ "$$answer" = "y" ] || { echo "aborted"; exit 1; };					\
-	sudo dd if="$(IMAGE)" of="$$dev" bs=4M conv=fsync status=progress;	\
-	sync; echo "done, the card can be removed"
+	firmware/common/scripts/write-sd-card.sh $(IMAGE) "$(SDCARD)"
 
 # remove the root file system (files of root), not while something is mounted in it
 clean:

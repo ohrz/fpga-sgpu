@@ -1,0 +1,8 @@
+PS1='sgpu# '
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+echo
+echo 'SGPU demo image. The scenes run on the video output.'
+echo '  killall sgpu-demo sgpu_gltest   stop the scenes'
+echo '  sgpu-demo [scene ...] &         start them again'
+echo '  sgpu_gltest -L                  list the scenes'
+echo '  cat /var/log/demo.log           messages of the demo'

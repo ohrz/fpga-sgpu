@@ -9,12 +9,15 @@
 # defaults for the variables that are not here.
 #-----------------------------------------------------------------------------
 
-PLATFORM_FLOWS			:= vivado sgpu kernel uboot boot rootfs
+PLATFORM_FLOWS			:= vivado sgpu kernel uboot boot demo rootfs
 PLATFORM_ARCH			:= zynq
 
 # vivado: the Digilent IP rgb2dvi; a fixed XSA for the FSBL
 VIVADO_SETUP_CHECKOUTS	:= vivado-library
 VIVADO_XSA_EXPORT_ARGS	:= --fixed
+
+# sgpu: the video mode of the HDMI output
+SGPU_BOARD_PROGRAMS		:= sw/hdmi-mode.c
 
 # kernel: the DTS files go into the kernel tree, KERNEL_DTB is the one that boots
 KERNEL_XILINX_DEVICE_TREE := zynq-zybo-z7-sgpu

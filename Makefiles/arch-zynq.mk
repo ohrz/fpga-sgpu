@@ -31,6 +31,8 @@ ROOTFS_ARCH				?= armhf
 # driver and scenes (FLOW=sgpu): CPU options of the compiler
 SGPU_CROSS_COMPILE		?= arm-linux-gnueabihf-
 SGPU_ARM_CPU			?= -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
+# more programs of the board (C files in firmware/targets/<board>)
+SGPU_BOARD_PROGRAMS	?=
 
 # every architecture: derived from the kernel settings of the profile
 BOOT_KERNEL_DTB			?= $(KERNEL_DTB)

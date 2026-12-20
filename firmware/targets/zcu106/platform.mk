@@ -9,7 +9,7 @@
 # defaults for the variables that are not here.
 #-----------------------------------------------------------------------------
 
-PLATFORM_FLOWS			:= vivado sgpu kernel boot rootfs
+PLATFORM_FLOWS			:= vivado sgpu kernel boot demo rootfs
 PLATFORM_ARCH			:= zynqmp
 
 # kernel: the device tree of the board with the SGPU (dts/), it includes the one of the kernel

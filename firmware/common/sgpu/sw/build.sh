@@ -20,6 +20,7 @@
 #     G       ARM compiler (default: arm-linux-gnueabihf-gcc or aarch64-linux-gnu-gcc, from the Vitis installation)
 #     ARM_CPU CPU options of the board (default: Cortex-A9 with NEON, arm64: Cortex-A53)
 #     R       ARM sysroot (optional, default: the sysroot of the compiler)
+#     STATIC=1 static programs
 #     NO_HW=1 build without the sw back end (SGPUGL_NO_HW)
 #     NO_FLOAT=1 build without the float API (the scenes need it)
 # -----------------------------------------------------------------------------
@@ -62,6 +63,7 @@ arm64)
     ;;
 esac
 
+[ -n "$STATIC" ] && LDL="$LDL -static"
 OUT=${OUT:-$D/build-sgpugl/$MODE}
 mkdir -p "$OUT/obj"
 

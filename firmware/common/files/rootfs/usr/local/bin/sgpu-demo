@@ -1,7 +1,12 @@
 #!/bin/sh
-# The show scenes of sgpu_gltest in a loop, with the HUD of the FPGA. Run it as root.
-# sgpu-demo.service starts it at boot. Arguments: the scenes (default: all).
-[ -x /usr/local/bin/hdmi-mode.py ] && hdmi-mode.py start
+# The show scenes of sgpu_gltest in a loop, with the HUD of the FPGA. Run it as root. It starts at boot
+# (sgpu-demo.service, or inittab of the demo image). Arguments: the scenes (default: all).
+PATH=/usr/local/bin:$PATH
+# boards with a program for the video mode (the display driver can need some seconds after the boot)
+if command -v hdmi-mode > /dev/null; then
+    n=0
+    until hdmi-mode start || [ $n -ge 10 ]; do n=$((n + 1)); sleep 1; done
+fi
 while true; do
     for scene in ${*:-voxel clock space crystal race}; do
         case $scene in

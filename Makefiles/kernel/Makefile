@@ -16,7 +16,7 @@ include $(dir $(lastword $(MAKEFILE_LIST)))../common.mk
 KERNEL_TOP		:= firmware/build/$(PLATFORM)/$(VIVADO_VER)
 KERNEL_DIR		:= $(KERNEL_TOP)/linux-xlnx
 KERNEL_OUT		:= $(KERNEL_TOP)/kernel
-KERNEL_ENV		:= CROSS_COMPILE=$(KERNEL_CROSS_COMPILE) ARCH=$(KERNEL_ARCH)
+KERNEL_ENV		:= CROSS_COMPILE=$(KERNEL_CROSS_COMPILE) ARCH=$(KERNEL_ARCH) KBUILD_BUILD_USER=fpga-sgpu KBUILD_BUILD_HOST=build
 KERNEL_BOOT		:= $(KERNEL_DIR)/arch/$(KERNEL_ARCH)/boot
 KERNEL_IMAGE	:= $(if $(filter arm,$(KERNEL_ARCH)),zImage,Image)
 KERNEL_FRAGMENTS := firmware/common/linux/kernel.config $(wildcard firmware/targets/$(PLATFORM)/files/kernel.config)
