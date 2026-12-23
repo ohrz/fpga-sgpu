@@ -115,7 +115,8 @@ entity sgpu_list_sort is
     G_LQ      : positive := 16;       -- G_INDEX: tokens of the expander
     G_FILLS   : positive := 8;        -- G_INDEX: open line fills (read bursts in addition to G_MAX_OUT)
     G_LT_BITS : positive := 20;       -- bits of a line start (lt_start_o)
-    G_PACK_TRI : boolean := false     -- G_INDEX: an ITRI becomes a packed triangle (C_OP_PTRI), not a TRI
+    G_PACK_TRI : boolean := false;    -- G_INDEX: an ITRI becomes a packed triangle (C_OP_PTRI), not a TRI
+    G_PACK_FLAT : boolean := false    -- with G_PACK_TRI: an IFLAT becomes a short packed triangle (C_OP_PFLAT)
     );
   port (
     clk_i         : in  std_logic;
@@ -237,6 +238,8 @@ architecture rtl of sgpu_list_sort is
   signal ar_addr   : addr_t := (others => '0');
   signal ar_len    : unsigned(7 downto 0) := (others => '0');
   signal cool      : std_logic := '0';
+  signal cool2     : std_logic := '0';     -- cool in the next clock too
+  signal fit_r     : std_logic := '0';     -- the next burst has a length and fits into the FIFO (one clock after ent_r, space_r)
   signal r_open    : natural range 0 to G_MAX_OUT := 0;
   signal inflight  : natural range 0 to G_FIFO + 2 * G_BURST := 0;   -- beats of open bursts
   signal ent_r     : natural range 0 to C_EPB := 0;
@@ -355,6 +358,7 @@ architecture rtl of sgpu_list_sort is
   signal ar_fill   : std_logic := '0';
   signal x_start   : std_logic := '0';
   signal x_clr_busy, x_idle : std_logic;
+  signal x_flat_err : std_logic := '0';
   signal x_level   : natural range 0 to G_FIFO;
   signal x_owr, x_oe : std_logic;
   signal x_od      : std_logic_vector(63 downto 0);
@@ -377,7 +381,7 @@ architecture rtl of sgpu_list_sort is
   begin
     u(63 downto 0) := d;
     -- an ITRI has 1 + R units also without G_INDEX (sgpu_units; the sort passes it unchanged)
-    return ix_units(u);
+    return ix_units(u, G_PACK_FLAT);
   end function units_of;
 
   -- units after the expansion (G_INDEX), else units_of
@@ -386,12 +390,13 @@ architecture rtl of sgpu_list_sort is
   begin
     u(63 downto 0) := d;
     if G_INDEX then
-      return ix_xunits(u, G_PACK_TRI);
+      return ix_xunits(u, G_PACK_TRI, G_PACK_FLAT);
     end if;
     return ix_units(u);
   end function xunits_of;
 
 begin
+  assert not G_PACK_FLAT or (G_PACK_TRI and G_INDEX) severity failure;
 
   assert G_BURST >= 2 and G_BURST <= 16 report "sgpu_list_sort: G_BURST is out of range" severity failure;
   assert G_FIFO >= 2 * G_BURST + C_SLACK report "sgpu_list_sort: G_FIFO is too small" severity failure;
@@ -593,9 +598,11 @@ begin
         end if;
       end if;
 
-      -- AXI error responses, read and write (saturated)
+      -- Saturated error count: AXI responses and (G_PACK_FLAT) short tags
+      -- that do not agree with the fetched vertex records.
       if st /= S_IDLE then
         v_e := resize(err_r, 9);
+        if G_PACK_FLAT and x_flat_err = '1' then v_e := v_e + 1; end if;
         if r0_v = '1' and r0_err = '1' then
           v_e := v_e + 1;
         end if;
@@ -637,7 +644,9 @@ begin
     if rising_edge(clk_i) then
       v_open := r_open;
       v_inf  := inflight;
-      cool   <= '0';
+      cool   <= cool2;
+      cool2  <= '0';
+      fit_r  <= to_sl(ent_r > 0 and (scat = '0' or 2 * ent_r <= space_r));
       if ar_v = '1' and m_arready_i = '1' then
         ar_v   <= '0';
         if ar_fill = '0' then
@@ -663,7 +672,7 @@ begin
       if G_INDEX and r0_v = '1' and r0_last = '1' then
         own_rp <= (own_rp + 1) mod C_OWN;
       end if;
-      -- next burst (registered space and length, one clock of rest after a start); a line fill first
+      -- next burst (registered space, length and compare, two clocks of rest after a start); a line fill first
       if f_ack = '1' then
         ar_v    <= '1';
         cool    <= '1';
@@ -673,9 +682,10 @@ begin
         own(own_wp) <= '1';
         own_wp  <= (own_wp + 1) mod C_OWN;
       elsif ar_v = '0' and cool = '0' and rd_go = '0' and p_stop = '0' and rd_rem /= 0
-         and r_open < G_MAX_OUT and ent_r > 0 and (scat = '0' or 2 * ent_r <= space_r) then
+         and r_open < G_MAX_OUT and fit_r = '1' then
         ar_v    <= '1';
         cool    <= '1';
+        cool2   <= '1';
         ar_fill <= '0';
         if G_INDEX then
           own(own_wp) <= '0';
@@ -702,6 +712,7 @@ begin
         rd_addr <= rd_base;
         rd_rem  <= rd_n;
         cool    <= '1';
+        cool2   <= '1';
       end if;
       r_open   <= v_open;
       inflight <= v_inf;
@@ -1182,7 +1193,8 @@ begin
 
     expand : entity work.sgpu_list_expand
       generic map (G_ADDR_W => G_ADDR_W, G_FIFO => G_FIFO, G_DF => G_FIFO, G_VC_LINES => G_VC_LINES,
-                   G_LQ => G_LQ, G_FILLS => G_FILLS, G_VQ => 16, G_PACK_TRI => G_PACK_TRI)
+                   G_LQ => G_LQ, G_FILLS => G_FILLS, G_VQ => 16, G_PACK_TRI => G_PACK_TRI,
+                   G_PACK_FLAT => G_PACK_FLAT)
       port map (
         clk_i => clk_i, rst_i => rst_i, start_i => x_start, clr_busy_o => x_clr_busy, idle_o => x_idle,
         vb_base_i => vb_base_i, vb_limit_i => vb_limit_i,
@@ -1191,7 +1203,8 @@ begin
         o_wr_o => x_owr, o_d_o => x_od, o_e_o => x_oe, o_off_o => x_ooff, o_n_o => x_on, df_level_i => df_level,
         f_req_o => f_req, f_addr_o => f_addr, f_len_o => f_len, f_ack_i => f_ack,
         fb_wr_i => r0_fv, fb_d_i => r0_d, fb_last_i => r0_last,
-        in_o => idx_in_o, miss_o => idx_miss_o, err_o => idx_err_o, wait_o => idx_wait_o);
+        in_o => idx_in_o, miss_o => idx_miss_o, err_o => idx_err_o, wait_o => idx_wait_o,
+        flat_err_o => x_flat_err);
   end generate ix_g;
 
   nix_g : if not G_INDEX generate

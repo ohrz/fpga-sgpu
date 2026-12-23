@@ -120,7 +120,8 @@ entity sgpu_list_fetch is
     G_LINE_SKIP : boolean := false;      -- jump to the first entry of a line (skip_i)
     G_LINES    : positive := 720;        -- G_LINE_SKIP: lines of the line table
     G_LT_BITS  : positive := 20;         -- G_LINE_SKIP: bits of a line start (units)
-    G_PACK_TRI : boolean := false        -- packed triangles C_OP_PTRI (else an unknown op with 1 unit)
+    G_PACK_TRI : boolean := false;       -- packed triangles C_OP_PTRI (else an unknown op with 1 unit)
+    G_PACK_FLAT : boolean := false       -- short packed triangles C_OP_PFLAT (with G_PACK_TRI)
     );
   port (
     clk_i          : in  std_logic;
@@ -135,9 +136,11 @@ entity sgpu_list_fetch is
     swap_o         : out std_logic;
     -- line walker
     frame_i        : in  std_logic;
+    keep_i         : in  std_logic := '0';   -- with frame_i: the same list again, a commit waits
     n_valid_o      : out std_logic;
     n_entry_o      : out std_logic_vector(C_UNIT_BITS*f_units(G_HW_SETUP, G_ZBUFFER, G_GOURAUD)-1 downto 0);
     n_rd_i         : in  std_logic;
+    low_o          : out std_logic := '0';   -- less than G_DEPTH / 4 units in the FIFO and more of the list to read
     -- G_LINE_SKIP: line table (list sort), skip (line walker)
     lt_we_i        : in  std_logic := '0';
     lt_line_i      : in  unsigned(C_COORD_BITS-1 downto 0) := (others => '0');
@@ -330,6 +333,8 @@ architecture rtl of sgpu_list_fetch is
   -- 3 of unit 0, the raster unit, the color of vertex 1
   signal u_p       : std_logic := '0';
   signal pk_r      : std_logic := '0';
+  signal u_flat, pk_flat : std_logic := '0';
+  signal pk_x0 : std_logic_vector(15 downto 0) := (others => '0');
   signal pk_c0, pk_c1 : std_logic_vector(23 downto 0) := (others => '0');
   signal pk_v0     : std_logic_vector(31 downto 0) := (others => '0');
   signal pk_rc, pk_ro : std_logic_vector(23 downto 0) := (others => '0');
@@ -403,6 +408,7 @@ architecture rtl of sgpu_list_fetch is
 
 begin
 
+  assert not G_PACK_FLAT or G_PACK_TRI report "G_PACK_FLAT requires G_PACK_TRI" severity failure;
   assert G_DATA_W = 32 or G_DATA_W = 64 or G_DATA_W = 128
     report "sgpu_list_fetch: G_DATA_W must be 32, 64 or 128" severity failure;
   assert G_BURST >= C_BPE and G_BURST <= 256
@@ -502,7 +508,7 @@ begin
       -- frame start: the active list again, discard the open bursts
       if frame_i = '1' then
         base := active;
-        if pend = '1' then
+        if pend = '1' and keep_i = '0' then
           base   := next_a;
           active <= next_a;
           act_v  <= '1';
@@ -588,6 +594,17 @@ begin
       end if;
     end if;
   end process proc;
+
+  -- the FIFO runs empty soon. Not at the end of the list or without a list (stop_rd): no more data come then
+  low_p : process(clk_i)
+  begin
+    if rising_edge(clk_i) then
+      low_o <= '0';
+      if f_level < G_DEPTH / 4 and stop_rd = '0' then
+        low_o <= '1';
+      end if;
+    end if;
+  end process low_p;
 
   -----------------------------------------------------------------------------
   -- G_LINE_SKIP: the line table and the steps of a jump. jp(1): address, jp(2): read register, jp(3): output
@@ -724,7 +741,9 @@ begin
         else
           -- unit 0
           n := unit_count(u_q);
-          if not G_PACK_TRI and op = C_OP_PTRI then
+          if G_PACK_FLAT and u_flat = '1' then
+            n := 2 + f_b2n(u_q(C_F_R) = '1');
+          elsif not G_PACK_TRI and op = C_OP_PTRI then
             n := 1;
           end if;
           f := u_q(23 downto 16);
@@ -734,11 +753,18 @@ begin
             part_v <= '1';
             -- the slot of each unit and the last unit (C_TAB)
             ti := to_integer(unsigned'(to_sl(op = C_OP_TRI) & f(C_F_S - 16) & f(C_F_Z - 16) & f(C_F_G - 16)));
-            if G_PACK_TRI and u_p = '1' then
+            if G_PACK_FLAT and u_flat = '1' then
+              -- The no-Z PTRI has the same length and the same optional
+              -- raster unit. The last beat pair also fills the Z slot.
+              ti := 16 + 4*f_b2n(u_q(C_F_R) = '1');
+            elsif G_PACK_TRI and u_p = '1' then
               ti := 16 + ti mod 8;
             end if;
             sel_r  <= C_TAB(ti).sel;
             end_r  <= C_TAB(ti).en;
+            if G_PACK_FLAT and G_ZBUFFER and u_flat = '1' then
+              sel_r(n-1)(f_slot_z(G_HW_SETUP)) <= '1';
+            end if;
             drop_r <= '0';
             old_r  <= u_old;
             if u_old = '1' then
@@ -761,6 +787,9 @@ begin
           -- unit 0 of the TRI: the op, no flag C_F_R
           e_k(tli)(31 downto 24) <= C_OP_TRI;
           e_k(tli)(C_F_R)        <= '0';
+          if G_PACK_FLAT and u_flat = '1' then
+            e_k(tli)(47 downto 32) <= (others => '0');
+          end if;
         end if;
         w_r <= tail;
       end if;
@@ -787,7 +816,9 @@ begin
       if f_rd = '1' then
         u_v <= '1';
         u_q <= f_q;
-        u_p <= to_sl(G_PACK_TRI and f_q(31 downto 24) = C_OP_PTRI);
+        u_flat <= to_sl(G_PACK_FLAT and flat_tag(f_q(31 downto 0), C_OP_PFLAT));
+        u_p <= to_sl((G_PACK_TRI and f_q(31 downto 24) = C_OP_PTRI) or
+                     (G_PACK_FLAT and flat_tag(f_q(31 downto 0), C_OP_PFLAT)));
         u_old <= to_sl(G_LINE_SKIP and sk_v = '1' and unsigned(f_q(C_COORD_BITS-1 downto 0)) < sk_n);
       elsif cons = '1' then
         u_v <= '0';
@@ -799,6 +830,8 @@ begin
       if G_PACK_TRI and look_d = '1' then
         if part_v = '0' then
           pk_r  <= u_p;
+          pk_flat <= u_flat;
+          pk_x0 <= u_q(47 downto 32);
           pk_c0 <= u_q(64+23 downto 64);
           pk_v0 <= u_q(127 downto 96);
           pk_rc <= (others => '0');
@@ -811,11 +844,13 @@ begin
         end if;
       end if;
       if frame_i = '1' or rst_i = '1' then
+        pk_flat <= '0';
         b_v    <= "00";
         part_v <= '0';
         u_v    <= '0';
       elsif G_LINE_SKIP and jgo = '1' then
         -- the valid entries stay (the walker removes them), the entry in work does not
+        pk_flat <= '0';
         b_v    <= v and not t;
         part_v <= '0';
         u_v    <= '0';
@@ -876,6 +911,19 @@ begin
           -- word 0 (switch line and side of a TRAP) has no function in a TRI: no logic for it
           v := sx(u_q(96+17 downto 96)) & sx(u_q(64+17 downto 64)) & sx(u_q(32+17 downto 32)) & u_q(31 downto 0);
           d((C_SLOT_S+1)*C_UNIT_BITS-1 downto C_SLOT_S*C_UNIT_BITS) := v;
+          if G_PACK_FLAT and pk_flat = '1' then
+            -- Restore TRI slots 1 and 2. Z stays in words 1..3 of
+            -- the final CONT; pk_ro supplies the polygon offset below.
+            v := flat_restore(pk_x0, pk_v0(25 downto 16))
+                 & std_logic_vector(resize(signed(pk_v0(15 downto 0)),32))
+                 & std_logic_vector(resize(signed(pk_x0),32)) & C_OP_CONT & pk_rc;
+            d(2*C_UNIT_BITS-1 downto C_UNIT_BITS) := v;
+            v := flat_restore(pk_v0(15 downto 0), u_q(23 downto 14))
+                 & flat_restore(pk_x0, u_q(13 downto 4))
+                 & flat_restore(pk_v0(15 downto 0), u_q(3 downto 0) & pk_v0(31 downto 26))
+                 & C_OP_CONT & x"000000";
+            d((C_SLOT_S+1)*C_UNIT_BITS-1 downto C_SLOT_S*C_UNIT_BITS) := v;
+          end if;
         end if;
         if G_ZBUFFER then
           d(f_slot_z(G_HW_SETUP)*C_UNIT_BITS+23 downto f_slot_z(G_HW_SETUP)*C_UNIT_BITS) := pk_ro;

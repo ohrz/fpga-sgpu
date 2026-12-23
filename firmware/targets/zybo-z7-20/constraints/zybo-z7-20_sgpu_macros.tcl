@@ -6,6 +6,9 @@
 # synthesis numbers (ARG__n, x0__n, plusOp) are left out, because such a name can be another block after a change.
 # A block that the netlist does not have is left out, and so is a place that is not free (a DSP of a cascade comes
 # with its neighbours). A new block has no fixed place.
+# The color multiplier of the light unit is light/cmul or light/cmul_g.cmul (newer RTL); both names are in the list.
+# Without a place it took two DSP sites of the fill unit and moved a DSP of the texture path to the other end of the
+# device (worst slack -0.703 ns).
 proc sgpu_macro_loc {site cell} {
   set c [get_cells -quiet $cell]
   if {[llength $c] != 1} { return 0 }
@@ -174,7 +177,9 @@ foreach {site cell} {
   DSP48_X2Y55 {design_1_i/sgpu/U0/core/sort_g.xf_g.xf/fpass/pm1_reg__0}
   DSP48_X2Y54 {design_1_i/sgpu/U0/core/sort_g.xf_g.xf/fpass/pm2_reg__0}
   DSP48_X4Y40 {design_1_i/sgpu/U0/core/sort_g.xf_g.xf/light/cmul/p_r_reg[1]}
+  DSP48_X4Y40 {design_1_i/sgpu/U0/core/sort_g.xf_g.xf/light/cmul_g.cmul/p_r_reg[1]}
   DSP48_X4Y41 {design_1_i/sgpu/U0/core/sort_g.xf_g.xf/light/cmul/p_r_reg[2]}
+  DSP48_X4Y41 {design_1_i/sgpu/U0/core/sort_g.xf_g.xf/light/cmul_g.cmul/p_r_reg[2]}
   DSP48_X2Y43 {design_1_i/sgpu/U0/core/sort_g.xf_g.xf/light/full_g.full/fmul/p_r_reg[1]}
   DSP48_X3Y59 {design_1_i/sgpu/U0/core/sort_g.xf_g.xf/light/full_g.full/lane_g[0].mul/p_r_reg[2]}
   DSP48_X4Y56 {design_1_i/sgpu/U0/core/sort_g.xf_g.xf/light/full_g.full/lane_g[1].mul/p_r_reg[2]}
@@ -318,4 +323,4 @@ foreach {site cell} {
   RAMB36_X4Y14 {design_1_i/sgpu/U0/core/zbuf_g.zbuf/packed_g.groups[0].ram_reg}
   RAMB36_X4Y18 {design_1_i/sgpu/U0/core/zbuf_g.zbuf/packed_g.groups[1].ram_reg}
 } { incr sgpu_macro_n [sgpu_macro_loc $site $cell] }
-puts "SGPU macro places: $sgpu_macro_n of 303 blocks fixed"
+puts "SGPU macro places: $sgpu_macro_n of 305 names fixed"

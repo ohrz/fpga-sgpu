@@ -32,7 +32,11 @@ entity tb_sgpu_fill_unit_rand is
     G_BLEND_FULL : boolean := false;
     G_STENCIL_BITS : natural := 0;    -- 1, 8: also stencil, protected bytes and logic operations (random for each span)
     G_CHAIN : boolean := false;       -- in each second line a span starts at the end of the span before (one word, other lanes)
-    G_LANE_HAZ : natural := 0         -- 1: G_LANE_HAZ with the first lanes of the spans, 2: with all lanes (s_fmask_i default)
+    G_LANE_HAZ : natural := 0;        -- 1: G_LANE_HAZ with the first lanes of the spans, 2: with all lanes (s_fmask_i default)
+    -- G_FAST_CLEAR: after each line the pixel port reads and clears its bank, the pixels must be those of the model.
+    -- In 3 of 4 lines there is a span with all pixels, mostly the first span and a clear, in some lines later or with
+    -- another color, Z, planes, stencil, protected bytes or a logic operation (then it is no clear)
+    G_FAST_CLEAR : boolean := false
     );
 end entity tb_sgpu_fill_unit_rand;
 
@@ -54,6 +58,13 @@ architecture sim of tb_sgpu_fill_unit_rand is
   signal s_x0, s_x1 : unsigned(12 downto 0) := (others => '0');
   signal s_fm : std_logic_vector(C_W-1 downto 0) := (others => '1');
   signal s_color : std_logic_vector(31 downto 0) := (others => '0');
+  signal s_full : std_logic := '0';
+  signal key : std_logic_vector(24 downto 0);
+  signal p_en, p_kwe : std_logic := '0';
+  signal p_bank, p_kbank : std_logic_vector(1 downto 0) := "00";
+  signal p_x : unsigned(12 downto 0) := (others => '0');
+  signal p_q : std_logic_vector(31 downto 0);
+  signal p_key : std_logic_vector(24 downto 0) := (others => '0');
   signal s_z, s_zw, s_g : std_logic := '0';
   signal s_sten : std_logic_vector(10 downto 0) := (others => '0');
   signal s_pres : std_logic_vector(3 downto 0) := (others => '0');
@@ -148,10 +159,11 @@ begin
                  G_Z_FORWARD_2 => G_ZFWD2, G_COLOR_HOLD => G_HOLD, G_BLEND_FULL => G_BLEND_FULL,
                  G_LANE_HAZ => G_LANE_HAZ > 0, G_STENCIL => G_STENCIL_BITS > 0,
                  G_STENCIL_BITS => maximum(G_STENCIL_BITS, 1), G_COLOR_MASK => G_STENCIL_BITS > 0,
-                 G_LOGIC_OP => G_STENCIL_BITS > 0)
+                 G_LOGIC_OP => G_STENCIL_BITS > 0, G_FAST_CLEAR => G_FAST_CLEAR)
     port map (
       clk_i => clk, rst_i => rst, flush_i => flush, bank_i => bank, bank_hi_i => bank_hi,
       s_valid_i => s_valid, s_ready_o => s_ready, s_x0_i => s_x0, s_x1_i => s_x1,
+      s_full_i => s_full, key_o => key,
       s_fmask_i => s_fm, s_stencil_i => s_sten, s_preserve_i => s_pres, s_logic_i => s_logic,
       st_tab_we_i => tab_we, st_tab_idx_i => tab_ix, st_tab_data_i => tab_d, st_tab_swap_i => tab_swap,
       s_color_i => s_color, idle_o => idle, opaque_o => opaque_cnt, blend_o => blend_cnt,
@@ -198,11 +210,13 @@ begin
 
   lb : entity work.sgpu_line_buffer
     generic map (G_PPC => 1, G_FILL_W => C_W, G_MAX_WIDTH => C_WIDTH, G_X_BITS => 13,
-                 G_SPLIT_COLOR => G_SPLIT, G_FOUR_LINES => G_SPLIT, G_PARITY_PORTS => G_PP)
+                 G_SPLIT_COLOR => G_SPLIT, G_FOUR_LINES => G_SPLIT, G_PARITY_PORTS => G_PP,
+                 G_FAST_CLEAR => G_FAST_CLEAR)
     port map (
       f_clk_i => clk, f_en_i => lb_en, f_we_i => lb_we, f_bank_i => lb_bank, f_word_i => lb_word,
       f_mask_i => lb_mask, f_data_i => lb_data, f_q_o => lb_q, f_bank_hi_i => lb_hi,
-      p_clk_i => pclk, p_en_i => '0', p_bank_i => '0', p_x_i => (others => '0'), p_q_o => open,
+      p_clk_i => pclk, p_en_i => p_en, p_bank_i => p_bank(0), p_x_i => p_x, p_q_o => p_q, p_bank_hi_i => p_bank(1),
+      p_key_we_i => p_kwe, p_key_bank_i => p_kbank, p_key_i => p_key,
       f_read_i => lb_read, f_read_bank_i => fu_read_bank, f_read_word_i => fu_read_word,
       f_read_bank_hi_i => fu_read_bank_hi,
       pp_en_i => pp_en, pp_we_i => pp_we, pp_bank_i => pp_bank, pp_hi_i => pp_hi, pp_word_i => pp_word,
@@ -220,6 +234,8 @@ begin
     variable lop : std_logic_vector(4 downto 0) := (others => '0');
     variable px0, px1, pairs : natural := 0;              -- the span before; spans in its word without a common lane
     variable chain : boolean := false;
+    variable clears, fulls : natural := 0;
+    variable lo2, hi2 : natural;                          -- pixels of the spans of a line without its clear
     variable spans, words, zspans : natural := 0;
     variable flushed : boolean := false;
     variable any_flush : boolean := false;
@@ -320,6 +336,7 @@ begin
     begin
       s_x0 <= to_unsigned(x0, 13);
       s_x1 <= to_unsigned(x1, 13);
+      s_full <= '1' when x0 = 0 and x1 = C_WIDTH else '0';
       for l in 0 to C_W-1 loop
         s_fm(l) <= '1' when G_LANE_HAZ /= 1 or (x0 - x0 mod C_W + l >= x0 and x0 - x0 mod C_W + l < x1) else '0';
       end loop;
@@ -417,6 +434,9 @@ begin
             x := (w-1)*C_W + l;
             if x < C_WIDTH then
               v := unsigned(lb_q(l*32+31 downto l*32));
+              if bk = b then                       -- G_FAST_CLEAR: the RAM has pixel XOR key (the other banks are empty)
+                v := v xor unsigned(std_logic_vector'((31 downto 24 => key(24)) & key(23 downto 0)));
+              end if;
               assert v = model(bk)(x)
                 report what & ": color bank " & integer'image(bk) & " pixel " & integer'image(x)
                        & " is " & to_hstring(v) & ", model " & to_hstring(model(bk)(x))
@@ -438,7 +458,36 @@ begin
       tick;
     end procedure check;
 
-    variable x0, x1, len, a, typ, mode, wlo, wn, nsp, fn, dbase, fl_at : natural;
+    -- the pixel side: key of the bank (the done event), read and clear of the complete bank. The pixels lo to hi - 1
+    -- are not checked
+    procedure scan_out(bk, lo, hi : natural; what : string) is
+      variable bv : std_logic_vector(1 downto 0);
+    begin
+      bv := std_logic_vector(to_unsigned(bk, 2));
+      p_key <= key;
+      wait until rising_edge(pclk);
+      p_kwe <= '1'; p_kbank <= bv;
+      wait until rising_edge(pclk);
+      p_kwe <= '0'; p_kbank <= not bv; p_key <= not key;    -- only the stored key counts
+      p_bank <= bv;
+      for x in 0 to C_WIDTH + 1 loop
+        p_en <= '1' when x < C_WIDTH else '0';
+        p_x  <= to_unsigned(x mod C_WIDTH, 13);
+        -- the bank changes directly after the last read, as in sgpu_pixel_engine
+        if x = C_WIDTH then p_bank <= not bv; end if;
+        wait until rising_edge(pclk);
+        wait for 1 ns;
+        if x >= 1 and x <= C_WIDTH and (x - 1 < lo or x - 1 >= hi) then
+          assert unsigned(p_q) = model(bk)(x - 1)
+            report what & ": pixel port, bank " & integer'image(bk) & " pixel " & integer'image(x - 1) & " is "
+                   & to_hstring(p_q) & ", model " & to_hstring(model(bk)(x - 1)) severity failure;
+        end if;
+      end loop;
+      model(bk) := (others => (others => '0'));
+      tick;
+    end procedure scan_out;
+
+    variable x0, x1, len, a, typ, mode, wlo, wn, nsp, fn, dbase, fl_at, full_at : natural;
     variable c : px_t;
     variable z, zw, g : boolean;
     variable p, dp : pl_t;
@@ -474,6 +523,7 @@ begin
       bank <= '1' when b mod 2 = 1 else '0';
       bank_hi <= '1' when b / 2 = 1 else '0';
       minx := C_WIDTH; maxx := 0;
+      lo2 := C_WIDTH; hi2 := 0;
       line_z := false;
       mode := rnd(6);
       chain := G_CHAIN and rnd(2) = 0;
@@ -481,6 +531,11 @@ begin
       if rnd(8) = 0 or wn > C_WORDS then wn := C_WORDS; end if;
       wlo := rnd(C_WORDS - wn + 1);
       nsp := 1 + rnd(48);
+      full_at := nsp;
+      if G_FAST_CLEAR and rnd(4) /= 0 then
+        full_at := 0;
+        if rnd(8) = 0 then full_at := rnd(nsp); end if;
+      end if;
       dbase := 1000 + 100 * rnd(4);
       fl_at := nsp + 1;
       if G_FLUSH and rnd(4) = 0 then fl_at := rnd(nsp); end if;
@@ -509,6 +564,11 @@ begin
           when 4 => if typ < 5 then typ := rnd(2); else typ := 6 + rnd(2); end if;      -- direct + translucent
           when others => null;
         end case;
+        if i = full_at then
+          x0 := 0;
+          x1 := C_WIDTH;
+          if rnd(6) /= 0 then typ := 0; end if;
+        end if;
         z := false; zw := false; g := false; a := 255;
         case typ is
           when 0 | 1 => null;
@@ -554,8 +614,29 @@ begin
           if rnd(16) = 0 then sten(10) := '1'; end if;
           if rnd(5) = 0 then pres := std_logic_vector(to_unsigned(rnd(16), 4)); end if;
           if rnd(5) = 0 then lop := '1' & std_logic_vector(to_unsigned(rnd(16), 4)); end if;
+          if i = full_at and rnd(3) /= 0 then
+            sten := (others => '0');
+            pres := (others => '0');
+            lop  := (others => '0');
+          end if;
         end if;
         send(x0, x1, c, z, zw, g, fn, p, dp);
+        if i > 0 or i /= full_at then
+          if x0 < lo2 then lo2 := x0; end if;
+          if x1 > hi2 then hi2 := x1; end if;
+        end if;
+        if i = full_at then
+          fulls := fulls + 1;
+          wait for 1 ns;
+          if i = 0 and a = 255 and not z and not g and sten(10 downto 9) = "00" and pres = "0000" and lop(4) = '0' then
+            clears := clears + 1;
+            assert key = '1' & std_logic_vector(c(23 downto 0)) report "no clear of the line" severity failure;
+          elsif i = 0 then
+            lo2 := 0;
+            hi2 := C_WIDTH;
+            assert key(24) = '0' report "clear of the line with a span that is no clear" severity failure;
+          end if;
+        end if;
         -- gap
         case rnd(8) is
           when 0 => for k in 0 to rnd(4) loop tick; end loop;
@@ -578,6 +659,9 @@ begin
       if flushed then
         -- the line is aborted: Z line free, then an opaque span over the touched pixels (same bank)
         for k in 1 to rnd(3) loop tick; end loop;
+        if G_FAST_CLEAR then
+          scan_out(b, lo2, hi2, "line " & integer'image(ln) & " (flush)");   -- the clear must be there
+        end if;
         lend <= '1'; tick; lend <= '0';
         zb_v := not zb_v;
         zm := (others => (others => '1'));
@@ -608,6 +692,9 @@ begin
       end if;
       for k in 1 to rnd(3) loop tick; end loop;
       assert idle = '1' report "not idle" severity failure;
+      if G_FAST_CLEAR then
+        scan_out(b, 0, 0, "line " & integer'image(ln));
+      end if;
       lend <= '1'; tick; lend <= '0';
       zb_v := not zb_v;
       zm := (others => (others => '1'));
@@ -624,7 +711,8 @@ begin
     report "tb_sgpu_fill_unit_rand: PASS seed " & integer'image(G_SEED) & " spans " & integer'image(spans)
            & " zspans " & integer'image(zspans) & " words " & integer'image(words)
            & " zfail " & integer'image(zfail_m) & " opaque " & integer'image(to_integer(opaque_cnt))
-           & " blend " & integer'image(to_integer(blend_cnt)) & " pairs " & integer'image(pairs);
+           & " blend " & integer'image(to_integer(blend_cnt)) & " pairs " & integer'image(pairs)
+           & " full spans " & integer'image(fulls) & " clears " & integer'image(clears);
     done <= true;
     wait;
   end process stim;
@@ -647,7 +735,7 @@ begin
   wd : process
     variable last_spans : natural := 0;
   begin
-    wait for 200 ms;
+    wait for 200 ms * (1 + 4 * boolean'pos(G_FAST_CLEAR));
     assert done report "timeout" severity failure;
     wait;
   end process wd;

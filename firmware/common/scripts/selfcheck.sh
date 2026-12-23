@@ -51,7 +51,7 @@ zcu106_hdmi() {
 
 step "scripts and flows" scripts
 step "links of the documents" links
-step "driver and C models (2 minutes)" sh firmware/common/sgpu/sw/build.sh host check gltest
+step "driver and C models (2 minutes)" sh firmware/common/sgpu/sw/build.sh host check gltest perf
 if command -v nvc > /dev/null; then sim=nvc; elif command -v ghdl > /dev/null; then sim=ghdl; else sim=; fi
 if [ -n "$sim" ]; then
     step "VHDL test benches ($sim)" make -j"$(nproc)" -C firmware/common/sgpu SIM=$sim test-unit

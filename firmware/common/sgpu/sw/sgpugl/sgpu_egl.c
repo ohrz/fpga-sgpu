@@ -523,6 +523,8 @@ EGLAPI EGLBoolean EGLAPIENTRY eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EG
                       SGPU_CAPS3_STENCIL_BITS(be->raster_caps3) : 1;
     c->blend_hw = !!(be->raster_caps3 & SGPU_CAPS3_BLEND);
     c->raster_hw = (be->raster_caps3 & SGPU_CAPS3_RASTER) && (c->caps & SGPU_CAPS_HW_SETUP);
+    c->pack_hw = (be->raster_caps3 & SGPU_CAPS3_PACK_TRI) && (c->caps & SGPU_CAPS_HW_SETUP) &&
+                 (c->caps & SGPU_CAPS_ZBUFFER) && (c->caps & SGPU_CAPS_GOURAUD);
     c->xf_raster = c->raster_hw && (be->raster_caps3 & SGPU_CAPS3_XF_RASTER);
     c->pofs_hw = (be->raster_caps3 & SGPU_CAPS3_POFS) && (c->caps & SGPU_CAPS_HW_SETUP) &&
                  (c->caps & SGPU_CAPS_TRI_ZG);

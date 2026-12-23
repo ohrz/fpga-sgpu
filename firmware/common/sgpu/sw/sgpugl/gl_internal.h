@@ -230,6 +230,7 @@ struct sgl_ctx {
     unsigned nstab;
     int blend_hw;           /* CAPS3 G_BLEND_FULL: all GL blend factors */
     int raster_hw;          /* CAPS3 SGPU_CAPS3_RASTER: raster fields in TRI entries (the setup) */
+    int pack_hw;            /* CAPS3 SGPU_CAPS3_PACK_TRI: packed triangles (PTRI) in the list of the CPU */
     int xf_raster;          /* CAPS3 SGPU_CAPS3_XF_RASTER: raster fields of the transform unit */
     int xf_fog;             /* CAPS3 SGPU_CAPS3_XF_FOG (and G_XF_LIGHT_SPEC): fog of the transform unit */
     int xf_fog_exp;         /* CAPS3 SGPU_CAPS3_XF_FOG_EXP (and xf_fog): GL_EXP and GL_EXP2 fog of the unit */
@@ -335,6 +336,10 @@ void sgl_xf_drop(struct sgl_ctx *c);                     /* a full clear: drop t
 /* 0: the software path draws the draw call; 1: the unit has it; 2: the unit has a part, the runs are in c->xf->run */
 int sgl_xf_draw(struct sgl_ctx *c, const struct sgl_xf_call *k);
 int sgl_xf_outside(struct sgl_ctx *c, const int32_t lo[3], const int32_t hi[3]);
+/* f(a, part, i0, i1) for the parts (at most SGL_PARTS) of 0 .. n - 1, each at least min long, on the threads of the driver; returns
+ * the number of parts */
+#define SGL_PARTS 16u
+unsigned sgl_par_run(uint32_t n, uint32_t min, void (*f)(void *a, unsigned part, uint32_t i0, uint32_t i1), void *a);
 void sgl_xf_mark(struct sgl_ctx *c, size_t u0, size_t u1);         /* compare: software units of such a call */
 unsigned sgl_xf_record(struct sgl_ctx *c, const void *vp, const void *np, const void *cp, unsigned i, uint32_t rec[8]);
 /* the records of the vertices lo .. lo + n - 1 for the usual formats (positions and normals GL_FLOAT, colors 4

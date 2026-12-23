@@ -64,7 +64,9 @@ entity tb_sgpu_sort_sys is
     G_MAXL       : positive := 16#4000#;
     G_FILL_W     : positive := 4;      -- pixels for each fill word
     G_HW_INDEX   : boolean  := false;  -- sgpu_core G_HW_INDEX (CAPS bit 6), indexed lists
-    G_SETUP_FAST : boolean  := false   -- sgpu_core G_SETUP_FAST
+    G_SETUP_FAST : boolean  := false;  -- sgpu_core G_SETUP_FAST
+    G_PACK_TRI   : boolean := false;
+    G_PACK_FLAT  : boolean := false
     );
 end entity tb_sgpu_sort_sys;
 
@@ -271,7 +273,7 @@ begin
       G_H_ACTIVE => T(0), G_H_FP => T(1), G_H_SYNC => T(2), G_H_BP => T(3),
       G_V_ACTIVE => T(4), G_V_FP => T(5), G_V_SYNC => T(6), G_V_BP => T(7),
       G_HW_SETUP => G_HW_SETUP, G_ZBUFFER => G_ZBUFFER, G_GOURAUD => G_GOURAUD, G_HW_SORT => true,
-      G_HW_INDEX => G_HW_INDEX,
+      G_HW_INDEX => G_HW_INDEX, G_PACK_TRI => G_PACK_TRI, G_PACK_FLAT => G_PACK_FLAT,
       G_SETUP_FAST => G_SETUP_FAST)
     port map (
       core_clk_i => core_clk, core_rst_i => core_rst,

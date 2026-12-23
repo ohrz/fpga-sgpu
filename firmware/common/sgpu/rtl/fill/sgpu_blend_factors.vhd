@@ -28,16 +28,35 @@ architecture rtl of sgpu_blend_factors is
   attribute use_dsp : string;
   attribute use_dsp of src_product, dst_product : signal is "yes";
 
-  -- one-hot decode of a factor mode (the modes are registers of the span,
-  -- so the decode is early in the clock and off the data path)
-  subtype sel_t is std_logic_vector(0 to 10);
-  function decode(mode : unsigned(3 downto 0)) return sel_t is
-    variable r : sel_t := (others => '0');
+  -- A factor is one of 0, s, d (the channel itself) and a (an alpha), or its inverse. a is sa, da or, for SATURATE,
+  -- min(sa, 255 - da). a is the same for the three color channels: 8 LUTs, and then one LUT for each factor bit. The modes are
+  -- registers of the span, so their decode is early in the clock and off the data path.
+  type ctl_t is record
+    src  : std_logic_vector(1 downto 0);             -- 0: 0, 1: s, 2: d, 3: a
+    inv  : std_logic;
+    a_s  : std_logic;                                -- a = sa (0: da)
+    sat  : std_logic;                                -- a = min(sa, 255 - da)
+    al_s : std_logic;                                -- alpha channel: sa, da (none: 0), the inverse
+    al_d : std_logic;
+    al_i : std_logic;
+  end record ctl_t;
+  function decode(mode : unsigned(3 downto 0)) return ctl_t is
+    variable c : ctl_t := ("00", '0', '0', '0', '0', '0', '0');
   begin
-    if to_integer(mode) <= 10 then
-      r(to_integer(mode)) := '1';
+    case to_integer(mode) is
+      when 1      => c.inv := '1'; c.al_i := '1';
+      when 2 | 3  => c.src := "01"; c.al_s := '1';
+      when 4 | 5  => c.src := "11"; c.a_s := '1'; c.al_s := '1';
+      when 6 | 7  => c.src := "11"; c.al_d := '1';
+      when 8 | 9  => c.src := "10"; c.al_d := '1';
+      when 10     => c.src := "11"; c.sat := '1'; c.al_i := '1';
+      when others => null;
+    end case;
+    if mode(0) = '1' and to_integer(mode) <= 9 then
+      c.inv  := '1';
+      c.al_i := '1';
     end if;
-    return r;
+    return c;
   end function decode;
 
   function sel8(b : std_logic) return byte_t is
@@ -45,59 +64,43 @@ architecture rtl of sgpu_blend_factors is
     return (others => b);
   end function sel8;
 
-  -- factor as an AND-OR of the one-hot modes, without SATURATE (mode 10).
-  -- SATURATE min(sa, 255 - da) needs a compare of sa and da; its result only
-  -- selects between two terms in the last level (timing round 2026-12-16;
-  -- the parts are kept signals, else synthesis merges them again)
-  function factor(sel : sel_t; s, d, sa, da : byte_t; alpha : boolean) return byte_t is
-    variable r : byte_t;
-  begin
-    r := sel8(sel(1)) or (sel8(sel(2)) and s) or (sel8(sel(3)) and not s) or
-         (sel8(sel(4)) and sa) or (sel8(sel(5)) and not sa) or (sel8(sel(6)) and da) or
-         (sel8(sel(7)) and not da) or (sel8(sel(8)) and d) or (sel8(sel(9)) and not d);
-    if alpha then
-      return r or sel8(sel(10));
-    end if;
-    return r;
-  end function factor;
-
-  signal ss, ds : sel_t;
-  signal sf_pre, df_pre : factor_array_t;
-  -- sa < 255 - da, one compare for each color channel (timing: one compare drove the 24 factor bits
-  -- -0.7 ns with 2.4 ns of route)
-  signal sat_lt : std_logic_vector(0 to 2);
+  signal sc, dc : ctl_t;
+  signal sa, da : byte_t;
+  signal s_a, d_a : byte_t;                          -- a of the two factors
+  signal s_lt, d_lt : std_logic;                     -- sa < 255 - da (s_lt: the source factor takes sa)
+  signal s_y : unsigned(8 downto 0);                 -- the compare value of s_lt
   attribute keep : string;
-  attribute keep of sf_pre, df_pre : signal is "true";
-  -- dont_touch: with keep synthesis merged the three compares into one
-  -- (one sat_lt with fanout 25, 1.65 ns of route into the factors)
-  attribute dont_touch : string;
-  attribute dont_touch of sat_lt : signal is "true";
-  signal nda_k : unsigned(7 downto 0);
-  attribute keep of nda_k : signal is "true";
+  attribute keep of s_a, d_a, s_lt : signal is "true";
   -- the factors are fabric registers next to their last LUT, not the B
   -- registers of the DSPs (the path a4 table ->
   -- compare -> factor ended at the DSP input with about 0.8 ns route and
   -- 0.45 ns setup); the DSP multiplies from them into its M register
   attribute keep of sf, df : signal is "true";
 begin
-  ss <= decode(src_factor_i);
-  ds <= decode(dst_factor_i);
-  -- three forms of sa < 255 - da (8 bits: not da = 255 - da), so that synthesis keeps three compares (with the
-  -- same form it merged them in spite of dont_touch and copied the result through a LUT1)
-  sat_lt(0) <= '1' when unsigned(src_i(31 downto 24)) < not unsigned(dst_i(31 downto 24)) else '0';
-  sat_lt(1) <= '1' when unsigned(dst_i(31 downto 24)) < not unsigned(src_i(31 downto 24)) else '0';
-  -- the form of 0 against a kept copy of 255 - da (the sum sa + da < 255 had 5 levels)
-  nda_k <= not unsigned(dst_i(31 downto 24));
-  sat_lt(2) <= '1' when unsigned(src_i(31 downto 24)) < nda_k else '0';
-  pre_g : for k in 0 to 3 generate
-    sf_pre(k) <= factor(ss, unsigned(src_i(8*k+7 downto 8*k)), unsigned(dst_i(8*k+7 downto 8*k)),
-                        unsigned(src_i(31 downto 24)), unsigned(dst_i(31 downto 24)), k = 3);
-    df_pre(k) <= factor(ds, unsigned(src_i(8*k+7 downto 8*k)), unsigned(dst_i(8*k+7 downto 8*k)),
-                        unsigned(src_i(31 downto 24)), unsigned(dst_i(31 downto 24)), k = 3);
-  end generate pre_g;
+  sc <= decode(src_factor_i);
+  dc <= decode(dst_factor_i);
+  sa <= unsigned(src_i(31 downto 24));
+  da <= unsigned(dst_i(31 downto 24));
+  -- one compare for each factor, in two forms (8 bits: not da = 255 - da)
+  -- s_lt is late (alpha table, compare), thus it selects a of the source factor alone: the compare value has the mode (256: always
+  -- sa, 0: never)
+  s_y  <= sc.a_s & (not da and sel8(sc.sat));
+  s_lt <= '1' when ('0' & sa) < s_y else '0';
+  d_lt <= '1' when da < not sa else '0';
+  s_a  <= sa when s_lt = '1' else da xor sel8(sc.sat);
+  d_a  <= sa when (dc.sat = '1' and d_lt = '1') or dc.a_s = '1' else da xor sel8(dc.sat);
 
   pipe : process(clk_i)
-    variable sa, da, sat : byte_t;
+    -- a factor bit of the four sources
+    function pick(c : ctl_t; s, d, a : byte_t) return byte_t is
+    begin
+      case c.src is
+        when "01"   => return s xor sel8(c.inv);
+        when "10"   => return d xor sel8(c.inv);
+        when "11"   => return a xor sel8(c.inv);
+        when others => return sel8(c.inv);
+      end case;
+    end function pick;
     variable total : unsigned(24 downto 0);
     variable up : unsigned(0 downto 0);
     variable r : unsigned(9 downto 0);
@@ -105,16 +108,13 @@ begin
     if rising_edge(clk_i) then
       src <= src_i;
       dst <= dst_i;
-      sa := unsigned(src_i(31 downto 24));
-      da := unsigned(dst_i(31 downto 24));
       for k in 0 to 3 loop
         if k < 3 then
-          if sat_lt(k) = '1' then sat := sa; else sat := not da; end if;
-          sf(k) <= sf_pre(k) or (sel8(ss(10)) and sat);
-          df(k) <= df_pre(k) or (sel8(ds(10)) and sat);
+          sf(k) <= pick(sc, unsigned(src_i(8*k+7 downto 8*k)), unsigned(dst_i(8*k+7 downto 8*k)), s_a);
+          df(k) <= pick(dc, unsigned(src_i(8*k+7 downto 8*k)), unsigned(dst_i(8*k+7 downto 8*k)), d_a);
         else
-          sf(k) <= sf_pre(k);
-          df(k) <= df_pre(k);
+          sf(k) <= ((sa and sel8(sc.al_s)) or (da and sel8(sc.al_d))) xor sel8(sc.al_i);
+          df(k) <= ((sa and sel8(dc.al_s)) or (da and sel8(dc.al_d))) xor sel8(dc.al_i);
         end if;
         -- Each factor byte twice: the DSP gives the product times 257.
         -- The second DSP adds the first product at its cascade input

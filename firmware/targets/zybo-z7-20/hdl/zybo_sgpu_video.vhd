@@ -99,9 +99,15 @@ entity zybo_sgpu_video is
     G_LINE_SKIP    : boolean  := false;  -- jump of the list fetcher when the active list is full (WALK_LIMIT bit 16)
     G_XF_PORT      : boolean  := false;  -- transform unit with its own AXI master m_xf_axi 
     G_XF_SHARE     : boolean  := false;  -- with G_XF_PORT: the list fetcher reads through m_xf_axi too, m_axi is not used
+    G_XF_B_OPEN    : natural  := 1;      -- with G_XF_SHARE: open read bursts of the transform unit at the shared port
+    G_XF_B_DYN     : boolean  := false;  -- with G_XF_B_OPEN > 1: only one open burst while the FIFO of the list fetcher is low
+    G_XF_WMERGE    : boolean  := false;  -- write bursts of the transform unit of up to 64 bytes in place of 16 bytes
     G_LANE_HAZ     : boolean  := false;  -- fill unit: a word waits for an older word only if both write a common pixel
+    G_FAST_CLEAR   : boolean  := false;  -- the clear of a complete line takes one clock of the fill unit
     G_LATE_LIMIT   : boolean  := false;  -- fewer active objects while the line walker is late (register WALK_LIMIT, needs G_FOUR_LINES)
     G_PACK_TRI     : boolean  := false;  -- packed triangles in the sorted list (needs G_HW_INDEX and G_HW_SETUP)
+    G_PACK_FLAT    : boolean  := false;  -- shorter packed triangles for flat color with Z (needs G_PACK_TRI)
+    G_WRITE_BACK   : boolean  := false;  -- complete pictures at overload (m_scan_axi, s_scan_axi; ARCHITECTURE.md section 23)
     G_SETUP_STREAM : natural  := 0;      -- streaming triangle setup: number of plane dividers (0: off)
     G_HDMI_IN     : boolean := true;   -- HDMI input as source (false: local clock only, rx_* unused)
     G_MAX_WIDTH : positive := 1280;
@@ -209,6 +215,50 @@ entity zybo_sgpu_video is
     m_xf_axi_bresp   : in  std_logic_vector(1 downto 0) := (others => '0');
     m_xf_axi_bvalid  : in  std_logic := '0';
     m_xf_axi_bready  : out std_logic;
+    -- write-back (G_WRITE_BACK): the frame buffer reader reads through s_scan_axi to m_scan_axi (the core
+    -- changes the read address), the write channels of m_scan_axi write the pictures
+    s_scan_axi_araddr  : in  std_logic_vector(31 downto 0) := (others => '0');
+    s_scan_axi_arlen   : in  std_logic_vector(3 downto 0) := (others => '0');
+    s_scan_axi_arsize  : in  std_logic_vector(2 downto 0) := (others => '0');
+    s_scan_axi_arburst : in  std_logic_vector(1 downto 0) := (others => '0');
+    s_scan_axi_arcache : in  std_logic_vector(3 downto 0) := (others => '0');
+    s_scan_axi_arprot  : in  std_logic_vector(2 downto 0) := (others => '0');
+    s_scan_axi_arvalid : in  std_logic := '0';
+    s_scan_axi_arready : out std_logic;
+    s_scan_axi_rdata   : out std_logic_vector(63 downto 0);
+    s_scan_axi_rresp   : out std_logic_vector(1 downto 0);
+    s_scan_axi_rlast   : out std_logic;
+    s_scan_axi_rvalid  : out std_logic;
+    s_scan_axi_rready  : in  std_logic := '0';
+    m_scan_axi_araddr  : out std_logic_vector(31 downto 0);
+    m_scan_axi_arlen   : out std_logic_vector(3 downto 0);
+    m_scan_axi_arsize  : out std_logic_vector(2 downto 0);
+    m_scan_axi_arburst : out std_logic_vector(1 downto 0);
+    m_scan_axi_arcache : out std_logic_vector(3 downto 0);
+    m_scan_axi_arprot  : out std_logic_vector(2 downto 0);
+    m_scan_axi_arvalid : out std_logic;
+    m_scan_axi_arready : in  std_logic := '0';
+    m_scan_axi_rdata   : in  std_logic_vector(63 downto 0) := (others => '0');
+    m_scan_axi_rresp   : in  std_logic_vector(1 downto 0) := (others => '0');
+    m_scan_axi_rlast   : in  std_logic := '0';
+    m_scan_axi_rvalid  : in  std_logic := '0';
+    m_scan_axi_rready  : out std_logic;
+    m_scan_axi_awaddr  : out std_logic_vector(31 downto 0);
+    m_scan_axi_awlen   : out std_logic_vector(3 downto 0);
+    m_scan_axi_awsize  : out std_logic_vector(2 downto 0);
+    m_scan_axi_awburst : out std_logic_vector(1 downto 0);
+    m_scan_axi_awcache : out std_logic_vector(3 downto 0);
+    m_scan_axi_awprot  : out std_logic_vector(2 downto 0);
+    m_scan_axi_awvalid : out std_logic;
+    m_scan_axi_wdata   : out std_logic_vector(63 downto 0);
+    m_scan_axi_wstrb   : out std_logic_vector(7 downto 0);
+    m_scan_axi_wlast   : out std_logic;
+    m_scan_axi_wvalid  : out std_logic;
+    m_scan_axi_awready : in  std_logic := '0';
+    m_scan_axi_wready  : in  std_logic := '0';
+    m_scan_axi_bvalid  : in  std_logic := '0';
+    m_scan_axi_bresp   : in  std_logic_vector(1 downto 0) := (others => '0');
+    m_scan_axi_bready  : out std_logic;
     irq           : out std_logic;
     -- local pixel clock (clocking wizard of the output) and the DRM display
     local_clk     : in  std_logic;
@@ -239,7 +289,7 @@ architecture rtl of zybo_sgpu_video is
   attribute X_INTERFACE_INFO      : string;
   attribute X_INTERFACE_PARAMETER : string;
   attribute X_INTERFACE_INFO of core_clk : signal is "xilinx.com:signal:clock:1.0 core_clk CLK";
-  attribute X_INTERFACE_PARAMETER of core_clk : signal is "ASSOCIATED_BUSIF s_axi:m_axi:m_sort_axi:m_xf_axi, ASSOCIATED_RESET core_rstn";
+  attribute X_INTERFACE_PARAMETER of core_clk : signal is "ASSOCIATED_BUSIF s_axi:m_axi:m_sort_axi:m_xf_axi:s_scan_axi:m_scan_axi, ASSOCIATED_RESET core_rstn";
   attribute X_INTERFACE_INFO of core_rstn : signal is "xilinx.com:signal:reset:1.0 core_rstn RST";
   attribute X_INTERFACE_PARAMETER of core_rstn : signal is "POLARITY ACTIVE_LOW";
   attribute X_INTERFACE_INFO of pix_clk : signal is "xilinx.com:signal:clock:1.0 pix_clk CLK";
@@ -325,6 +375,54 @@ architecture rtl of zybo_sgpu_video is
   attribute X_INTERFACE_PARAMETER of m_xf_axi_araddr : signal is
     "XIL_INTERFACENAME m_xf_axi, PROTOCOL AXI3, READ_WRITE_MODE READ_WRITE, DATA_WIDTH 64, ADDR_WIDTH 32, " &
     "ID_WIDTH 0, MAX_BURST_LENGTH 16, NUM_READ_OUTSTANDING 16, NUM_WRITE_OUTSTANDING 16";
+  attribute X_INTERFACE_INFO of s_scan_axi_araddr : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi ARADDR";
+  attribute X_INTERFACE_INFO of s_scan_axi_arlen : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi ARLEN";
+  attribute X_INTERFACE_INFO of s_scan_axi_arsize : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi ARSIZE";
+  attribute X_INTERFACE_INFO of s_scan_axi_arburst : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi ARBURST";
+  attribute X_INTERFACE_INFO of s_scan_axi_arcache : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi ARCACHE";
+  attribute X_INTERFACE_INFO of s_scan_axi_arprot : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi ARPROT";
+  attribute X_INTERFACE_INFO of s_scan_axi_arvalid : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi ARVALID";
+  attribute X_INTERFACE_INFO of s_scan_axi_arready : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi ARREADY";
+  attribute X_INTERFACE_INFO of s_scan_axi_rdata : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi RDATA";
+  attribute X_INTERFACE_INFO of s_scan_axi_rresp : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi RRESP";
+  attribute X_INTERFACE_INFO of s_scan_axi_rlast : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi RLAST";
+  attribute X_INTERFACE_INFO of s_scan_axi_rvalid : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi RVALID";
+  attribute X_INTERFACE_INFO of s_scan_axi_rready : signal is "xilinx.com:interface:aximm:1.0 s_scan_axi RREADY";
+  attribute X_INTERFACE_INFO of m_scan_axi_araddr : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi ARADDR";
+  attribute X_INTERFACE_INFO of m_scan_axi_arlen : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi ARLEN";
+  attribute X_INTERFACE_INFO of m_scan_axi_arsize : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi ARSIZE";
+  attribute X_INTERFACE_INFO of m_scan_axi_arburst : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi ARBURST";
+  attribute X_INTERFACE_INFO of m_scan_axi_arcache : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi ARCACHE";
+  attribute X_INTERFACE_INFO of m_scan_axi_arprot : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi ARPROT";
+  attribute X_INTERFACE_INFO of m_scan_axi_arvalid : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi ARVALID";
+  attribute X_INTERFACE_INFO of m_scan_axi_arready : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi ARREADY";
+  attribute X_INTERFACE_INFO of m_scan_axi_rdata : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi RDATA";
+  attribute X_INTERFACE_INFO of m_scan_axi_rresp : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi RRESP";
+  attribute X_INTERFACE_INFO of m_scan_axi_rlast : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi RLAST";
+  attribute X_INTERFACE_INFO of m_scan_axi_rvalid : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi RVALID";
+  attribute X_INTERFACE_INFO of m_scan_axi_rready : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi RREADY";
+  attribute X_INTERFACE_INFO of m_scan_axi_awaddr : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi AWADDR";
+  attribute X_INTERFACE_INFO of m_scan_axi_awlen : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi AWLEN";
+  attribute X_INTERFACE_INFO of m_scan_axi_awsize : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi AWSIZE";
+  attribute X_INTERFACE_INFO of m_scan_axi_awburst : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi AWBURST";
+  attribute X_INTERFACE_INFO of m_scan_axi_awcache : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi AWCACHE";
+  attribute X_INTERFACE_INFO of m_scan_axi_awprot : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi AWPROT";
+  attribute X_INTERFACE_INFO of m_scan_axi_awvalid : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi AWVALID";
+  attribute X_INTERFACE_INFO of m_scan_axi_wdata : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi WDATA";
+  attribute X_INTERFACE_INFO of m_scan_axi_wstrb : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi WSTRB";
+  attribute X_INTERFACE_INFO of m_scan_axi_wlast : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi WLAST";
+  attribute X_INTERFACE_INFO of m_scan_axi_wvalid : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi WVALID";
+  attribute X_INTERFACE_INFO of m_scan_axi_awready : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi AWREADY";
+  attribute X_INTERFACE_INFO of m_scan_axi_wready : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi WREADY";
+  attribute X_INTERFACE_INFO of m_scan_axi_bvalid : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi BVALID";
+  attribute X_INTERFACE_INFO of m_scan_axi_bresp : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi BRESP";
+  attribute X_INTERFACE_INFO of m_scan_axi_bready : signal is "xilinx.com:interface:aximm:1.0 m_scan_axi BREADY";
+  attribute X_INTERFACE_PARAMETER of s_scan_axi_araddr : signal is
+    "XIL_INTERFACENAME s_scan_axi, PROTOCOL AXI3, READ_WRITE_MODE READ_ONLY, DATA_WIDTH 64, ADDR_WIDTH 32, " &
+    "ID_WIDTH 0, MAX_BURST_LENGTH 16, NUM_READ_OUTSTANDING 8, NUM_WRITE_OUTSTANDING 0";
+  attribute X_INTERFACE_PARAMETER of m_scan_axi_araddr : signal is
+    "XIL_INTERFACENAME m_scan_axi, PROTOCOL AXI3, READ_WRITE_MODE READ_WRITE, DATA_WIDTH 64, ADDR_WIDTH 32, " &
+    "ID_WIDTH 0, MAX_BURST_LENGTH 16, NUM_READ_OUTSTANDING 8, NUM_WRITE_OUTSTANDING 8";
 
   component sgpu_core is
     generic (
@@ -394,11 +492,17 @@ architecture rtl of zybo_sgpu_video is
       G_XF_FOG_EXP   : boolean  := false;
       G_POLY_OFFSET  : boolean  := false;
       G_LANE_HAZ     : boolean  := false;
+      G_FAST_CLEAR   : boolean  := false;
       G_XF_PORT      : boolean  := false;
       G_XF_SHARE     : boolean  := false;
+      G_XF_B_OPEN    : natural  := 1;
+      G_XF_B_DYN     : boolean  := false;
+      G_XF_WMERGE    : boolean  := false;
       G_LATE_LIMIT   : boolean  := false;
       G_LINE_SKIP    : boolean  := false;
       G_PACK_TRI     : boolean  := false;
+      G_PACK_FLAT    : boolean  := false;
+      G_WRITE_BACK   : boolean  := false;
       G_SETUP_STREAM : natural  := 0);
     port (
       core_clk_i    : in  std_logic;
@@ -491,6 +595,26 @@ architecture rtl of zybo_sgpu_video is
       m_xf_axi_bresp   : in  std_logic_vector(1 downto 0);
       m_xf_axi_bvalid  : in  std_logic;
       m_xf_axi_bready  : out std_logic;
+      m_wb_axi_awaddr  : out std_logic_vector(31 downto 0);
+      m_wb_axi_awlen   : out std_logic_vector(7 downto 0);
+      m_wb_axi_awsize  : out std_logic_vector(2 downto 0);
+      m_wb_axi_awburst : out std_logic_vector(1 downto 0);
+      m_wb_axi_awcache : out std_logic_vector(3 downto 0);
+      m_wb_axi_awprot  : out std_logic_vector(2 downto 0);
+      m_wb_axi_awvalid : out std_logic;
+      m_wb_axi_awready : in  std_logic;
+      m_wb_axi_wdata   : out std_logic_vector(63 downto 0);
+      m_wb_axi_wstrb   : out std_logic_vector(7 downto 0);
+      m_wb_axi_wlast   : out std_logic;
+      m_wb_axi_wvalid  : out std_logic;
+      m_wb_axi_wready  : in  std_logic;
+      m_wb_axi_bresp   : in  std_logic_vector(1 downto 0);
+      m_wb_axi_bvalid  : in  std_logic;
+      m_wb_axi_bready  : out std_logic;
+      scan_araddr_i    : in  std_logic_vector(31 downto 0);
+      scan_arvalid_i   : in  std_logic;
+      scan_arready_i   : in  std_logic;
+      scan_araddr_o    : out std_logic_vector(31 downto 0);
       irq_o         : out std_logic;
       vid_clk_i     : in  std_logic;
       vid_rst_i     : in  std_logic;
@@ -520,6 +644,7 @@ architecture rtl of zybo_sgpu_video is
   signal in_rgb     : std_logic_vector(23 downto 0);
   signal o_rgb      : std_logic_vector(23 downto 0);
   signal core_rst   : std_logic;
+  signal m_scan_axi_awlen8 : std_logic_vector(7 downto 0);
 
   attribute ASYNC_REG : string;
   attribute ASYNC_REG of lock_meta : signal is "TRUE";
@@ -639,8 +764,10 @@ begin
                  G_STENCIL => G_STENCIL, G_STENCIL_BITS => G_STENCIL_BITS, G_TEXTURE => G_TEXTURE,
                  G_TEX_A4 => G_TEX_A4, G_PATTERN => G_PATTERN,
                  G_XF_RASTER => G_XF_RASTER, G_XF_FOG => G_XF_FOG, G_XF_FOG_EXP => G_XF_FOG_EXP,
-                 G_POLY_OFFSET => G_POLY_OFFSET, G_PACK_TRI => G_PACK_TRI, G_LATE_LIMIT => G_LATE_LIMIT, G_LINE_SKIP => G_LINE_SKIP,
-                 G_SETUP_STREAM => G_SETUP_STREAM, G_LANE_HAZ => G_LANE_HAZ, G_XF_PORT => G_XF_PORT, G_XF_SHARE => G_XF_SHARE,
+                 G_POLY_OFFSET => G_POLY_OFFSET, G_PACK_TRI => G_PACK_TRI, G_PACK_FLAT => G_PACK_FLAT,
+                 G_WRITE_BACK => G_WRITE_BACK,
+                 G_LATE_LIMIT => G_LATE_LIMIT, G_LINE_SKIP => G_LINE_SKIP,
+                 G_SETUP_STREAM => G_SETUP_STREAM, G_LANE_HAZ => G_LANE_HAZ, G_FAST_CLEAR => G_FAST_CLEAR, G_XF_PORT => G_XF_PORT, G_XF_SHARE => G_XF_SHARE, G_XF_B_OPEN => G_XF_B_OPEN, G_XF_B_DYN => G_XF_B_DYN, G_XF_WMERGE => G_XF_WMERGE,
                  G_FILL_W => G_FILL_W, G_MAX_ACTIVE => G_MAX_ACTIVE, G_MAX_WIDTH => G_MAX_WIDTH, G_H_ACTIVE => G_H_ACTIVE, G_H_FP => G_H_FP,
                  G_H_SYNC => G_H_SYNC, G_H_BP => G_H_BP, G_V_ACTIVE => G_V_ACTIVE, G_V_FP => G_V_FP,
                  G_V_SYNC => G_V_SYNC, G_V_BP => G_V_BP)
@@ -735,6 +862,26 @@ begin
       m_xf_axi_bresp    => m_xf_axi_bresp,
       m_xf_axi_bvalid   => m_xf_axi_bvalid,
       m_xf_axi_bready   => m_xf_axi_bready,
+      m_wb_axi_awaddr   => m_scan_axi_awaddr,
+      m_wb_axi_awlen    => m_scan_axi_awlen8,
+      m_wb_axi_awsize   => m_scan_axi_awsize,
+      m_wb_axi_awburst  => m_scan_axi_awburst,
+      m_wb_axi_awcache  => m_scan_axi_awcache,
+      m_wb_axi_awprot   => m_scan_axi_awprot,
+      m_wb_axi_awvalid  => m_scan_axi_awvalid,
+      m_wb_axi_awready  => m_scan_axi_awready,
+      m_wb_axi_wdata    => m_scan_axi_wdata,
+      m_wb_axi_wstrb    => m_scan_axi_wstrb,
+      m_wb_axi_wlast    => m_scan_axi_wlast,
+      m_wb_axi_wvalid   => m_scan_axi_wvalid,
+      m_wb_axi_wready   => m_scan_axi_wready,
+      m_wb_axi_bresp    => m_scan_axi_bresp,
+      m_wb_axi_bvalid   => m_scan_axi_bvalid,
+      m_wb_axi_bready   => m_scan_axi_bready,
+      scan_araddr_i     => s_scan_axi_araddr,
+      scan_arvalid_i    => s_scan_axi_arvalid,
+      scan_arready_i    => m_scan_axi_arready,
+      scan_araddr_o     => m_scan_axi_araddr,
       irq_o         => irq,
       vid_clk_i     => pclk,
       vid_rst_i     => prst,
@@ -746,6 +893,22 @@ begin
       out_hs_o      => out_hsync,
       out_vs_o      => out_vsync,
       out_data_o    => o_rgb);
+
+
+  -- frame buffer reader: only the address goes through the core
+  m_scan_axi_awlen <= m_scan_axi_awlen8(3 downto 0);
+  m_scan_axi_arlen <= s_scan_axi_arlen;
+  m_scan_axi_arsize <= s_scan_axi_arsize;
+  m_scan_axi_arburst <= s_scan_axi_arburst;
+  m_scan_axi_arcache <= s_scan_axi_arcache;
+  m_scan_axi_arprot <= s_scan_axi_arprot;
+  m_scan_axi_arvalid <= s_scan_axi_arvalid;
+  m_scan_axi_rready <= s_scan_axi_rready;
+  s_scan_axi_arready <= m_scan_axi_arready;
+  s_scan_axi_rdata <= m_scan_axi_rdata;
+  s_scan_axi_rresp <= m_scan_axi_rresp;
+  s_scan_axi_rlast <= m_scan_axi_rlast;
+  s_scan_axi_rvalid <= m_scan_axi_rvalid;
 
   out_data  <= o_rgb(23 downto 16) & o_rgb(7 downto 0) & o_rgb(15 downto 8);
   pix_clk   <= pclk;

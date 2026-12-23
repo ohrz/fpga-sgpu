@@ -25,9 +25,12 @@
 --     - the limit works only after an abort and a drop in the same frame,
 --     - the number of lines without done is in G_MIN_MISS .. G_MAX_MISS.
 --   G_LINE_SKIP: the walker and the list path skip the new entries of a line
---   after the first drop. The array after the walk must be the same as
---   without the skip. Only spans of new objects after the first drop can be
---   missing, and the drop counter can be lower.
+--   after the first drop. The model takes the number of new entries of a walk
+--   from the walker and does the walk at its end. A walk without a skip must
+--   take all entries of the line. After a skip because of a drop, the array
+--   must be the same as without the skip.
+--   G_LATE_SKIP: a walk without spans can also skip its new entries, but not
+--   in line 0. The model loses the same objects as the walker.
 --   With G_RAW, the model of the list path is replaced by sgpu_list_fetch
 --   (with the line table) and sgpu_tri_setup_stream and a memory. G_RAW has
 --   the units of the sorted list (TRI or PTRI), G_LIST the same list after
@@ -64,11 +67,14 @@ entity tb_sgpu_line_walker_late is
     G_SETUP_CLKS : positive := 8;
     G_FILL_W     : positive := 8;
     G_LINE_SKIP   : boolean := false;
+    G_LATE_SKIP   : boolean := false;     -- late_skip_i (needs G_LINE_SKIP)
+    G_PACK_FLAT   : boolean := false;     -- real list path: short flat triangles in the list
     G_JUMP       : natural  := 200;       -- model of the list path: clocks of a jump; 0: no jump
     G_RAW        : string   := "";        -- the sorted list of G_LIST as the board has it: the real list path
     G_LAT        : positive := 40;        -- real list path: clocks from the address to the first beat
     G_STALL      : natural  := 0;         -- real list path: percent of the clocks without a beat
     G_MIN_SKIPS  : natural  := 0;         -- jumps of the real list path in the run
+    G_MIN_LATE_SKIPS : natural := 0;      -- late skips in the run
     G_MIN_MISS   : natural  := 0;         -- for each frame
     G_MAX_MISS   : natural  := 100000
     );
@@ -93,6 +99,14 @@ architecture sim of tb_sgpu_line_walker_late is
   type objs_t is array (natural range <>) of obj_t;
   type objs_ptr is access objs_t;
   type nats_t is array (natural range <>) of natural;
+
+  function f_sl (b : boolean) return std_logic is
+  begin
+    if b then
+      return '1';
+    end if;
+    return '0';
+  end function f_sl;
   type nats_ptr is access nats_t;
 
   function f_entry (o : obj_t) return std_logic_vector is
@@ -317,7 +331,7 @@ begin
       f_color_o => f_color, f_bank_o => open, f_flush_o => f_flush, f_idle_i => f_idle,
       f_z_o => open, f_zw_o => open, f_g_o => open, f_p_o => open, f_dp_o => open, f_lend_o => lend,
       clear_i => '0', abort_o => abort_cnt, max_clks_o => open, spans_o => open,
-      drop_o => drop_cnt, active_max_o => open, limit_i => limit, skip_en_i => '1', skip_o => skip, skip_next_o => skip_next);
+      drop_o => drop_cnt, active_max_o => open, limit_i => limit, skip_en_i => '1', late_skip_i => f_sl(G_LATE_SKIP), skip_o => skip, skip_next_o => skip_next);
 
   load_p : process
   begin
@@ -438,7 +452,7 @@ begin
     constant C_MEM : natural := 16#0100_0000#;
   begin
     fetch : entity work.sgpu_list_fetch
-      generic map (G_HW_SETUP => true, G_ZBUFFER => true, G_GOURAUD => true, G_PACK_TRI => true,
+      generic map (G_HW_SETUP => true, G_ZBUFFER => true, G_GOURAUD => true, G_PACK_TRI => true, G_PACK_FLAT => G_PACK_FLAT,
                    G_LINE_SKIP => G_LINE_SKIP, G_LINES => G_H)
       port map (
         clk_i => clk, rst_i => rst, list_next_i => to_unsigned(C_MEM, 32), commit_i => commit, commit_tab_i => '1',
@@ -505,7 +519,11 @@ begin
           y := y + 1;
         end loop;
         exit when u0(31 downto 24) = C_OP_END;
-        u := u + unit_count(u0);
+        if G_PACK_FLAT and flat_tag(u0(31 downto 0), C_OP_PFLAT) then
+          u := u + 2 + boolean'pos(u0(C_F_R) = '1');
+        else
+          u := u + unit_count(u0);
+        end if;
       end loop;
       lt_we  <= '0';
       commit <= '1';
@@ -654,7 +672,7 @@ begin
   end process stat_p;
 
   -----------------------------------------------------------------------------
-  -- reference model: one walk at each start, compare at its end
+  -- reference model: it stores the start values and the spans of a walk, calculates the walk at its end and compares
   -----------------------------------------------------------------------------
   ref_p : process(clk)
     alias start_s is << signal .tb_sgpu_line_walker_late.dut.pf_clr : std_logic >>;
@@ -664,19 +682,20 @@ begin
     alias cnt_s is << signal .tb_sgpu_line_walker_late.dut.cnt_a : natural range 0 to G_MAX_ACTIVE >>;
     type ids_t is array (0 to G_MAX_ACTIVE-1) of natural;
     variable act, nxt : ids_t;
-    variable na, nb, nx, ia, k, y, lim : natural := 0;
+    variable na, nb, nx, ia, k, y, lim, last : natural := 0;
     variable late, full : boolean := false;
     variable st : objs_ptr;
     variable o  : obj_t;
     variable x0, x1 : integer;
-    variable ns, got : natural := 0;                  -- spans of the walk, spans seen
-    variable sx0, sx1 : nats_ptr;
-    variable sid, snew, after_drop  : nats_ptr;
-    variable n_miss, n_chk : natural := 0;
-    variable d0, drops : natural := 0;
-    variable skip0, walk, take_new, is_new : boolean := false;
+    variable ns, got : natural := 0;                  -- spans of the model, spans seen
+    variable gx0, gx1 : nats_ptr;
+    type cols_t is array (natural range <>) of std_logic_vector(31 downto 0);
+    type cols_ptr is access cols_t;
+    variable gcol : cols_ptr;
+    variable d0, drops, taken : natural := 0;
+    variable skip0, walk, skipped, drop_seen, late_sk : boolean := false;
     variable chk_cnt : boolean := false;
-    variable n_lim, n_walk : natural := 0;
+    variable n_lim, n_walk, n_chk, n_spans, n_dskip, n_lskip, n_lost : natural := 0;
     variable shown : boolean := false;
 
     function f_ceil (v : signed(31 downto 0)) return integer is
@@ -687,11 +706,9 @@ begin
     if rising_edge(clk) and ready then
       if st = null then
         st := new objs_t(0 to list.count-1);
-        sx0 := new nats_t(0 to list.count);
-        sx1 := new nats_t(0 to list.count);
-        sid := new nats_t(0 to list.count);
-        snew := new nats_t(0 to list.count);
-        after_drop := new nats_t(0 to list.count);
+        gx0 := new nats_t(0 to list.count);
+        gx1 := new nats_t(0 to list.count);
+        gcol := new cols_t(0 to list.count);
       end if;
       if chk_cnt then
         assert cnt_s = nb report "line " & integer'image(y) & ": " & integer'image(cnt_s)
@@ -701,37 +718,114 @@ begin
       end if;
       -- spans to the fill unit
       if f_valid = '1' and f_ready = '1' and f_flush = '0' then
-        assert walk and got < ns report "line " & integer'image(y) & ": too many spans" severity failure;
-        -- G_LINE_SKIP: new entries after the first drop have no span
-        while G_LINE_SKIP and drops > 0 and got < ns - 1 and not (to_integer(f_x0) = sx0(got)
-              and to_integer(f_x1) = sx1(got) and f_color = st(sid(got)).color) loop
-          assert snew(got) = 1 and after_drop(got) = 1 report "line " & integer'image(y) & ": a span is missing" severity failure;
-          got := got + 1;
-          n_miss := n_miss + 1;
-        end loop;
-        assert to_integer(f_x0) = sx0(got) and to_integer(f_x1) = sx1(got) and f_color = st(sid(got)).color
-          report "line " & integer'image(y) & " span " & integer'image(got) & ": wrong span, " & integer'image(to_integer(f_x0))
-          & " .. " & integer'image(to_integer(f_x1)) & " " & to_hstring(f_color) & ", expected " & integer'image(sx0(got))
-          & " .. " & integer'image(sx1(got)) & " " & to_hstring(st(sid(got)).color) severity failure;
+        assert walk report "a span without a walk" severity failure;
+        assert not skip0 report "spans of a skipped line" severity failure;
+        gx0(got)  := to_integer(f_x0);
+        gx1(got)  := to_integer(f_x1);
+        gcol(got) := f_color;
         got := got + 1;
+      end if;
+      -- new entries of the walk
+      if walk and skip = '1' and not skipped then
+        skipped := true;
+        drop_seen := to_integer(drop_cnt) /= d0;
+        late_sk := not drop_seen;
+        assert G_LINE_SKIP report "skip without the option" severity failure;
+        assert drop_seen or (G_LATE_SKIP and skip_s = '1' and y > 0)
+          report "line " & integer'image(y) & ": skip without a cause" severity failure;
+      end if;
+      if n_rd = '1' and skip = '0' then
+        assert walk report "entry without a walk" severity failure;
+        taken := taken + 1;
       end if;
       if lend = '1' then
         assert walk report "end without a start" severity failure;
+        for i in nx to nx + taken - 1 loop
+          assert st(i).y0 <= y report "line " & integer'image(y) & ": an entry of a later line" severity failure;
+        end loop;
+        last := nx + taken;
+        nb := 0;
+        ns := 0;
+        ia := 0;
+        drops := 0;
+        loop
+          if ia < na and (nx = last or st(act(ia)).order <= st(nx).order) then
+            k := act(ia);
+            ia := ia + 1;
+          elsif nx < last then
+            k := nx;
+            nx := nx + 1;
+          else
+            exit;
+          end if;
+          o := st(k);
+          if o.sw and o.ym = y then
+            if o.side = '1' then
+              o.r := o.x3;
+              o.dr := o.dx3;
+            else
+              o.l := o.x3;
+              o.dl := o.dx3;
+            end if;
+          end if;
+          if o.y1 > y then
+            x0 := maximum(f_ceil(o.l), 0);
+            x1 := minimum(f_ceil(o.r), G_W);
+            if x1 > x0 then
+              if ns < got then
+                assert gx0(ns) = x0 and gx1(ns) = x1 and gcol(ns) = o.color
+                  report "line " & integer'image(y) & " span " & integer'image(ns) & ": wrong span, " & integer'image(gx0(ns))
+                  & " .. " & integer'image(gx1(ns)) & " " & to_hstring(gcol(ns)) & ", expected " & integer'image(x0)
+                  & " .. " & integer'image(x1) & " " & to_hstring(o.color) severity failure;
+              end if;
+              ns := ns + 1;
+            end if;
+          end if;
+          o.l := o.l + o.dl;
+          o.r := o.r + o.dr;
+          st(k) := o;
+          if o.y1 > y + 1 then
+            if nb < lim then
+              nxt(nb) := k;
+              nb := nb + 1;
+            else
+              drops := drops + 1;
+            end if;
+          end if;
+        end loop;
+        n_spans := n_spans + got;
         if skip0 then
           assert got = 0 report "spans of a skipped line" severity failure;
         elsif skip_s = '0' then
-          while G_LINE_SKIP and got < ns and snew(got) = 1 and after_drop(got) = 1 loop
-            got := got + 1;
-            n_miss := n_miss + 1;
-          end loop;
           assert got = ns report "line " & integer'image(y) & ": " & integer'image(got) & " spans, expected "
             & integer'image(ns) severity failure;
         else
+          assert got <= ns report "too many spans" severity failure;
           late := true;                               -- a line abort in this walk
         end if;
-        assert to_integer(drop_cnt) - d0 = drops or (G_LINE_SKIP and drops > 0 and to_integer(drop_cnt) - d0 > 0
-               and to_integer(drop_cnt) - d0 < drops) report "line " & integer'image(y) & ": drops "
+        assert to_integer(drop_cnt) - d0 = drops report "line " & integer'image(y) & ": drops "
           & integer'image(to_integer(drop_cnt) - d0) & ", expected " & integer'image(drops) severity failure;
+        full := full or drops > 0;
+        if skipped then
+          k := nx;
+          while nx < st'length and st(nx).y0 <= y loop
+            nx := nx + 1;
+          end loop;
+          if late_sk then
+            n_lskip := n_lskip + 1;
+            n_lost := n_lost + nx - k;
+          else
+            -- the array is full, and the entries that are left are after its last object
+            assert drops > 0 and nb = lim report "skip, the array is not full" severity failure;
+            for i in k to nx - 1 loop
+              assert st(i).order >= st(nxt(nb-1)).order or st(i).y1 <= y + 1
+                report "line " & integer'image(y) & ": the skip lost an object of the array" severity failure;
+            end loop;
+            n_dskip := n_dskip + 1;
+          end if;
+        else
+          assert nx = st'length or st(nx).y0 > y report "line " & integer'image(y) & ": new entries are missing" severity failure;
+        end if;
         walk := false;
         chk_cnt := true;
       end if;
@@ -742,6 +836,8 @@ begin
         y     := to_integer(line_s);
         d0    := to_integer(drop_cnt);
         got   := 0;
+        taken := 0;
+        skipped := false;
         act   := nxt;
         na    := nb;
         if frame = '1' then
@@ -763,63 +859,14 @@ begin
           n_lim := n_lim + 1;
         end if;
         n_walk := n_walk + 1;
-        nb := 0;
-        ns := 0;
-        ia := 0;
-        drops := 0;
-        loop
-          take_new := nx < st'length and st(nx).y0 <= y;
-          if ia < na and (not take_new or st(act(ia)).order <= st(nx).order) then
-            k := act(ia);
-            is_new := false;
-            ia := ia + 1;
-          elsif take_new then
-            k := nx;
-            is_new := true;
-            nx := nx + 1;
-          else
-            exit;
-          end if;
-          o := st(k);
-          if o.sw and o.ym = y then
-            if o.side = '1' then
-              o.r := o.x3;
-              o.dr := o.dx3;
-            else
-              o.l := o.x3;
-              o.dl := o.dx3;
-            end if;
-          end if;
-          if o.y1 > y then
-            x0 := maximum(f_ceil(o.l), 0);
-            x1 := minimum(f_ceil(o.r), G_W);
-            if x1 > x0 then
-              sx0(ns) := x0;
-              sx1(ns) := x1;
-              sid(ns) := k;
-              snew(ns) := boolean'pos(is_new);
-              after_drop(ns) := boolean'pos(drops > 0);
-              ns := ns + 1;
-            end if;
-          end if;
-          o.l := o.l + o.dl;
-          o.r := o.r + o.dr;
-          st(k) := o;
-          if o.y1 > y + 1 then
-            if nb < lim then
-              nxt(nb) := k;
-              nb := nb + 1;
-            else
-              drops := drops + 1;
-            end if;
-          end if;
-        end loop;
-        full := full or drops > 0;
       end if;
     end if;
     if fin and not shown then
       shown := true;
-      report "walks " & integer'image(n_walk) & ", with the limit " & integer'image(n_lim) & ", array checks " & integer'image(n_chk) & ", new spans skipped " & integer'image(n_miss);
+      report "walks " & integer'image(n_walk) & ", with the limit " & integer'image(n_lim) & ", array checks "
+        & integer'image(n_chk) & ", spans " & integer'image(n_spans) & ", skips after a drop " & integer'image(n_dskip)
+        & ", late skips " & integer'image(n_lskip) & " (" & integer'image(n_lost) & " objects)";
+      assert n_lskip >= G_MIN_LATE_SKIPS report "not enough late skips" severity failure;
     end if;
   end process ref_p;
 

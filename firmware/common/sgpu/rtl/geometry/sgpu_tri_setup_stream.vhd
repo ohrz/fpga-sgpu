@@ -43,10 +43,12 @@
 --                     only). Bit lengths, steps, FIFO.
 --     planes          one plane in each clock from ft(1): Z, R, G, B (only
 --                     the planes of the flags). Products, X and Y, N, M, bit
---                     length, steps, FIFO. The alignment is behind the FIFO.
+--                     length, steps, normalization, FIFO.
 --   Divider steps: m is the number of quotient digits of this edge or plane,
---   rounded up to one of 8 values (C_EM, C_PM), thus the alignment is one
---   8:1 multiplexer for each bit. 8 to 12 steps are common.
+--   for an edge rounded up to one of 8 values (C_EM), thus the alignment is
+--   one 8:1 multiplexer for each bit. 8 to 12 steps are common. A plane has
+--   the exact number: |A| and N are normalized before the FIFO
+--   (sgpu_div_srt).
 --   Edge pipeline: signed Q and R, dx, X(n0) as stage P of sgpu_tri_setup,
 --   then x = X(n0) + off * dx of this edge (one multiplier).
 --   Plane pipeline: p0 = v0 + (px (8 - x0) + py (8 - y0) + 8) >> 4, then the
@@ -88,12 +90,15 @@ entity sgpu_tri_setup_stream is
     G_STENCIL    : boolean := false;
     G_TEXTURE    : boolean := false;
     G_POLY_OFFSET : boolean := false;
+    G_STRIPS    : boolean  := false;  -- the x reject uses win_lo_i and win_hi_i (stable from frame_i)
     G_EDGE_DIV  : positive := 4;      -- edge dividers
     G_PLANE_DIV : positive := 6       -- plane dividers (x and y of one plane each)
     );
   port (
     clk_i     : in  std_logic;
     rst_i     : in  std_logic;
+    win_lo_i  : in  unsigned(10 downto 0) := (others => '0');   -- G_STRIPS: pixels of the strip [win_lo_i, win_hi_i)
+    win_hi_i  : in  unsigned(10 downto 0) := (others => '0');
     frame_i   : in  std_logic;
     -- input (list fetcher)
     i_valid_i : in  std_logic;
@@ -134,6 +139,9 @@ architecture rtl of sgpu_tri_setup_stream is
   constant C_HK : natural := 64;                     -- head bits with a register output: units 0 (op, y0, order)
   signal head_k, spare_k : std_logic_vector(C_HK-1 downto 0);
   signal head_valid, spare_valid : std_logic := '0';
+  signal skid_w, skid_r : std_logic := '0';          -- slot of sgpu_skid for the next push, slot of the head
+  attribute max_fanout : integer;
+  attribute max_fanout of skid_r : signal is 64;
 
   function omask return ent_t is
     variable mask : ent_t := (others => '1');
@@ -270,10 +278,9 @@ architecture rtl of sgpu_tri_setup_stream is
     return u(58 downto 1);
   end function num;
 
-  -- the divider steps of an edge and of a plane: the least value that is not less than the digits
+  -- the divider steps of an edge: the least value that is not less than the digits
   type steps_t is array (0 to 7) of natural;
   constant C_EM : steps_t := (8, 9, 10, 11, 12, 13, 15, 17);
-  constant C_PM : steps_t := (8, 9, 10, 11, 12, 13, 16, 28);
   function step_sel(m : unsigned(5 downto 0); t : steps_t) return unsigned is
     variable r : unsigned(2 downto 0) := "111";
   begin
@@ -311,6 +318,15 @@ architecture rtl of sgpu_tri_setup_stream is
     return std_logic_vector(r);
   end function al_low;
 
+  -- v * 2^(v'length - bn): the highest bit of v (bit length bn) goes to the top. The shift is by not bn = 63 - bn, thus
+  -- there is no subtraction
+  function norm(v : unsigned; bn : unsigned(5 downto 0)) return unsigned is
+    variable r : unsigned(62 downto 0);
+  begin
+    r := shift_left(resize(v, 63), to_integer(not bn));
+    return r(62 downto 63 - v'length);
+  end function norm;
+
   constant C_SB   : positive := 4;                   -- slot bits
   constant C_NS   : positive := 2**C_SB;             -- slots
   constant C_TMAX : positive := 7;                   -- TRI in the unit (the next take starts below this)
@@ -336,6 +352,7 @@ architecture rtl of sgpu_tri_setup_stream is
   -- F: the entry and the steps
   signal f_pass   : std_logic := '0';                -- an entry that is not a TRI waits for its RAM write
   signal f_e      : ent_t := (others => '0');
+  signal x_lo, x_hi : signed(17 downto 0);
   signal f_hz     : std_logic := '0';
   signal f_hg     : std_logic := '0';
   signal f_slot   : slot_t := (others => '0');
@@ -512,16 +529,19 @@ architecture rtl of sgpu_tri_setup_stream is
   signal pb_p1, pb_p2, pb_p3, pb_p4 : signed(51 downto 0) := (others => '0');
   signal pc_p1, pc_p2, pc_p3, pc_p4 : signed(51 downto 0) := (others => '0');
   signal px_x, px_y : signed(52 downto 0) := (others => '0');
+  signal p_k      : unsigned(1 downto 0) := (others => '0');      -- the plane of this clock (ft(1) .. ft(4))
   signal pn_x, pn_y : signed(57 downto 0) := (others => '0');
   subtype m_t is unsigned(55 downto 0);
   signal pm_x, pm_y, pl_x, pl_y, po_x, po_y : m_t := (others => '0');
   signal pm_n, pl_n, po_n : std_logic_vector(1 downto 0) := "00";   -- N < 0 (y, x)
   signal pl_bn    : unsigned(5 downto 0) := (others => '0');
   signal c6_bd    : unsigned(5 downto 0) := (others => '0');      -- bitlen(|A|)
-  signal po_s     : unsigned(2 downto 0) := (others => '0');
-  signal c9_ad    : unsigned(36 downto 0) := (others => '0');     -- |A| for the push of the planes
+  signal po_m     : unsigned(4 downto 0) := (others => '0');      -- steps
+  signal po_h     : std_logic := '0';                             -- the numerators need a shift by one to the right
+  signal po_z     : std_logic := '0';                             -- |N| < |A|: the quotients are 0 (or -1)
+  signal c9_ad    : unsigned(36 downto 0) := (others => '0');     -- |A| for the push of the planes, normalized
   signal c2_a, c2_b, c8_a, c8_b : d19_t := (others => '0');       -- 8 - x0, 8 - y0
-  constant C_PQ   : positive := 56 + 56 + 2 + 3 + 37;
+  constant C_PQ   : positive := 56 + 56 + 2 + 5 + 1 + 1 + 37;
   constant C_PS   : positive := 32 + 19 + 19 + 2 + 1 + C_SB;
   type pq_mem_t is array (0 to 31) of std_logic_vector(C_PQ-1 downto 0);
   type ps_mem_t is array (0 to 31) of std_logic_vector(C_PS-1 downto 0);
@@ -530,12 +550,12 @@ architecture rtl of sgpu_tri_setup_stream is
   signal pq_wp, pq_rp, ps_rp : unsigned(4 downto 0) := (others => '0');
   signal pq_cnt   : natural range 0 to 31 := 0;
   signal ph_ld, ph_v : std_logic := '0';
-  signal ph_r     : std_logic_vector(73 downto 0) := (others => '0');
-  signal ph_l     : std_logic_vector(111 downto 0) := (others => '0');
+  signal ph_w     : std_logic_vector(75 downto 0) := (others => '0');
+  signal ph_l     : std_logic_vector(41 downto 0) := (others => '0');
+  signal ph_q     : std_logic_vector(1 downto 0) := "00";
   signal ph_n     : std_logic_vector(1 downto 0) := "00";
   signal ph_m     : unsigned(4 downto 0) := (others => '0');
   signal ph_d     : unsigned(36 downto 0) := (others => '0');
-  signal ph_d3    : unsigned(38 downto 0) := (others => '0');
   signal ph_rdy   : std_logic;
   signal pr_pop, pr_v : std_logic;
   signal pr_q     : std_logic_vector(71 downto 0);
@@ -566,7 +586,6 @@ architecture rtl of sgpu_tri_setup_stream is
   signal o_wr     : std_logic := '0';
   signal r_slot   : slot_t := (others => '0');
   signal r_tri    : std_logic := '0';
-  attribute max_fanout : integer;
   attribute max_fanout of r_slot : signal is 48;
   signal r_e      : ent_t;                                        -- the E RAM
   signal r_l      : std_logic_vector(3*13+1 downto 0);
@@ -756,6 +775,20 @@ begin
   -- stage F: step n (registers c<n>_*) computes in the clock ft(n - 1) and
   -- holds its result for 6 clocks or more
   -----------------------------------------------------------------------------
+  -- the limits of the x reject: a vertex x <= x_lo is left of the screen or the strip, x > x_hi is right of it
+  win_g : if G_STRIPS generate
+    win_p : process(clk_i)
+    begin
+      if rising_edge(clk_i) then
+        x_lo <= signed(resize(win_lo_i & "0000", 18)) - 8;
+        x_hi <= signed(resize(win_hi_i & "0000", 18)) + 8;
+      end if;
+    end process win_p;
+  else generate
+    x_lo <= to_signed(-8, 18);
+    x_hi <= to_signed(C_XHI, 18);
+  end generate win_g;
+
   f_p : process(clk_i)
     variable x, y       : v18_arr_t;
     variable inr        : boolean;
@@ -775,8 +808,8 @@ begin
                       and in_range(word(f_e, 1 + (2*i+1) / 3, 1 + (2*i+1) mod 3));
           x(i) := signed(word(f_e, 1 + (2*i) / 3, 1 + (2*i) mod 3)(17 downto 0));
           y(i) := signed(word(f_e, 1 + (2*i+1) / 3, 1 + (2*i+1) mod 3)(17 downto 0));
-          c1_xlo(i) <= '1' when x(i) <= -8 else '0';
-          c1_xhi(i) <= '1' when x(i) > C_XHI else '0';
+          c1_xlo(i) <= '1' when x(i) <= x_lo else '0';
+          c1_xhi(i) <= '1' when x(i) > x_hi else '0';
         end loop;
         c1_inr  <= '1' when inr else '0';
         -- Z without G_ZBUFFER or G without G_GOURAUD: dropped
@@ -907,7 +940,7 @@ begin
         c6_bd <= bitlen(c5_ad);
       end if;
       if ft(8) = '1' then
-        c9_ad <= c5_ad;
+        c9_ad <= norm(c5_ad, c6_bd);
       end if;
     end if;
   end process f_p;
@@ -1155,11 +1188,16 @@ begin
       variable v0, v1, v2 : signed(32 downto 0);
       variable sg, z      : std_logic;
       variable w          : std_logic_vector(C_PQ-1 downto 0);
-      variable ps         : unsigned(2 downto 0);
+      variable df         : unsigned(6 downto 0);
+      variable a, b       : unsigned(38 downto 0);
+      variable m          : std_logic_vector(55 downto 0);
+      variable h, q       : std_logic;
     begin
       if rising_edge(clk_i) then
         -- 1: the differences of the plane k
-        k := 3 when ft(4) = '1' else 2 when ft(3) = '1' else 1 when ft(2) = '1' else 0;
+        p_k <= to_unsigned(3, 2) when ft(3) = '1' else to_unsigned(2, 2) when ft(2) = '1' else
+               to_unsigned(1, 2) when ft(1) = '1' else to_unsigned(0, 2);
+        k := to_integer(p_k);
         pv <= ((ft(1) and f_hz) or ((ft(2) or ft(3) or ft(4)) and f_hg)) & pv(1 to 7);
         pt <= ptag_t'(to_unsigned(k, 2), ft(4) or (ft(1) and not f_hg), f_slot) & pt(1 to 7);
         v0 := (others => '0');
@@ -1212,10 +1250,16 @@ begin
         pl_x  <= pm_x;
         pl_y  <= pm_y;
         pl_n  <= pm_n;
-        -- 8: steps
-        po_s  <= step_sel(digits(pl_bn, c6_bd), C_PM);
-        po_x  <= pl_x;
-        po_y  <= pl_y;
+        -- 8: the highest bit of the larger M goes to the top, steps = floor((bn - bd) / 2) + 1
+        df    := resize(pl_bn, 7) - resize(c6_bd, 7);
+        po_z  <= df(6);
+        po_h  <= not df(0);
+        po_m  <= df(5 downto 1) + 1;
+        if df(6) = '1' then
+          po_m <= to_unsigned(1, 5);
+        end if;
+        po_x  <= norm(pl_x, pl_bn);
+        po_y  <= norm(pl_y, pl_bn);
         po_n  <= pl_n;
         -- 8 - x0 and 8 - y0 for the push (ft(9) to ft(12))
         if ft(1) = '1' then
@@ -1229,25 +1273,51 @@ begin
 
         -- FIFO: the ring operands, and the operands of the plane pipeline
         if p_push = '1' then
-          pq_mem(to_integer(pq_wp)) <= std_logic_vector(po_y) & std_logic_vector(po_x) & po_n & std_logic_vector(po_s)
-                                       & std_logic_vector(c9_ad);
+          pq_mem(to_integer(pq_wp)) <= std_logic_vector(po_y) & std_logic_vector(po_x) & po_n & std_logic_vector(po_m)
+                                       & po_z & po_h & std_logic_vector(c9_ad);
           ps_mem(to_integer(pq_wp)) <= std_logic_vector(pw_v0(8)) & std_logic_vector(c8_b) & std_logic_vector(c8_a)
                                        & std_logic_vector(pt(8).k) & pt(8).last & std_logic_vector(pt(8).slot);
           pq_wp <= pq_wp + 1;
         end if;
-        -- head register: the alignment, and 3 |A|
+        -- head register: M / 4^m with the highest bit at bit 35 (or 34 with h = 1), thus less than half of the
+        -- normalized |A|, or |A| less with the first quotient digit 1. The rest of M is 21 bits.
         if ph_ld = '1' then
-          w     := pq_mem(to_integer(pq_rp));
-          ps    := unsigned(w(39 downto 37));
-          ph_r  <= al_rem(unsigned(w(153 downto 98)), ps, C_PM, 37) & al_rem(unsigned(w(97 downto 42)), ps, C_PM, 37);
-          ph_l  <= al_low(unsigned(w(153 downto 98)), ps, C_PM, w(41))
-                   & al_low(unsigned(w(97 downto 42)), ps, C_PM, w(40));
-          ph_n  <= w(41 downto 40);
-          ph_m  <= to_unsigned(C_PM(to_integer(ps)), 5);
+          w := pq_mem(to_integer(pq_rp));
+          h := w(37);
+          for i in 0 to 1 loop
+            m := w(46+56*i+55 downto 46+56*i);
+            q := not h and m(55) and (m(54) or not w(35));
+            a := (others => '1');
+            b := (others => q);
+            for k in 0 to 37 loop
+              a(k+1) := '0';
+              if k < 35 then
+                a(k+1) := (m(k+20) and not h) or (m(k+21) and h);
+              elsif k = 35 then
+                a(k+1) := m(55) and not h;
+              end if;
+              if k < 37 then
+                b(k+1) := not w(k) and q;
+              end if;
+            end loop;
+            a := a + b;
+            ph_w(38*i+37 downto 38*i) <= std_logic_vector(a(38 downto 1));
+            ph_q(i) <= q;
+            ph_l(21*i+20 downto 21*i) <= m(19 downto 0) & '0';
+            if h = '1' then
+              ph_l(21*i+20 downto 21*i) <= m(20 downto 0);
+            end if;
+          end loop;
+          ph_n  <= w(45 downto 44);
+          ph_m  <= unsigned(w(43 downto 39));
           ph_d  <= unsigned(w(36 downto 0));
-          ph_d3 <= resize(unsigned(w(36 downto 0)), 39) + shift_left(resize(unsigned(w(36 downto 0)), 39), 1);
           ph_v  <= '1';
           pq_rp <= pq_rp + 1;
+          if w(38) = '1' then
+            ph_w <= (others => '0');
+            ph_l <= (others => '0');
+            ph_q <= "00";
+          end if;
         elsif ph_rdy = '1' then
           ph_v <= '0';
         end if;
@@ -1272,23 +1342,22 @@ begin
     end process plane_p;
     ph_ld <= '1' when pq_cnt /= 0 and (ph_v = '0' or ph_rdy = '1') else '0';
 
-    plane_div : entity work.sgpu_div_ring
-      generic map (G_N => G_PLANE_DIV, G_NUM => 2, G_DW => 37, G_LW => 56, G_QW => 36)
+    plane_div : entity work.sgpu_div_srt
+      generic map (G_N => G_PLANE_DIV, G_NUM => 2, G_DW => 37, G_NW => 21, G_QW => 36)
       port map (
         clk_i     => clk_i,
         clr_i     => clr,
         i_valid_i => ph_v,
         i_ready_o => ph_rdy,
-        i_r_i     => ph_r,
+        i_w_i     => ph_w,
         i_l_i     => ph_l,
+        i_q_i     => ph_q,
         i_neg_i   => ph_n,
         i_d_i     => ph_d,
-        i_d3_i    => ph_d3,
         i_m_i     => ph_m,
         o_pop_o   => pr_pop,
         o_valid_o => pr_v,
-        o_q_o     => pr_q,
-        o_r_o     => open);
+        o_q_o     => pr_q);
 
     t_p : process(clk_i)
       variable pa, pb : signed(54 downto 0);
@@ -1591,15 +1660,16 @@ begin
   fifo_rd   <= not spare_valid;
   o_valid_o <= head_valid;
 
-  -- the data is in shift registers (sgpu_skid); the opcode, y0 and order of the head (the merge
+  -- the data is in a RAM of two slots (sgpu_skid); the opcode, y0 and order of the head (the merge
   -- decision of the walker) are registers
   skid : entity work.sgpu_skid
-    generic map (G_WIDTH => C_EW)
+    generic map (G_WIDTH => C_EW, G_RAM => true)
     port map (
       clk_i  => clk_i,
       push_i => fifo_valid and fifo_rd,
       d_i    => fifo_entry,
-      two_i  => spare_valid,
+      wsel_i => skid_w,
+      rsel_i => skid_r,
       q_o    => skid_q);
 
   o_entry_p : process(all)
@@ -1615,13 +1685,16 @@ begin
       -- the copy valid; the walker decision need not enable the data flops.
       if fifo_valid = '1' and fifo_rd = '1' then
         spare_k <= fifo_entry(C_HK-1 downto 0);
+        skid_w  <= not skid_w;
       end if;
       if o_rd_i = '1' and spare_valid = '1' then
         head_k <= spare_k;
+        skid_r <= not skid_r;
         spare_valid <= '0';
       elsif fifo_valid = '1' and fifo_rd = '1' then
         if head_valid = '0' or o_rd_i = '1' then
           head_k <= fifo_entry(C_HK-1 downto 0);
+          skid_r <= skid_w;
           head_valid <= '1';
         else
           spare_valid <= '1';

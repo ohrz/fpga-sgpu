@@ -403,7 +403,7 @@ int sgl_frame_end(struct sgl_ctx *c)
     c->st.xf_ovf = c->xst.ovf_in + c->xst.ovf_mat;
     c->st.caps = c->caps;
     c->st.cpu_ms = 1e3 * (sgl_now() - c->t_frame0);
-    struct sgl_frame f = { c->list, c->units, c->st.frame, NULL, 0, c->xf };
+    struct sgl_frame f = { c->list, c->units, c->st.frame, NULL, 0, c->xf, c->cleared && !c->overlay };
     int refused = c->strict && (c->st.unsupported || c->st.ignored);
     if (refused)
         fprintf(stderr, "sgpuGL: frame %u refused by triangle profile (%u unsupported, %u ignored)\n",
@@ -797,7 +797,10 @@ static void emit_tri(struct sgl_ctx *c, const struct sgl_dc *d, const int32_t v[
         (!(flags & (SGPU_F_Z | SGPU_F_G)) || (c->caps & SGPU_CAPS_TRI_ZG))) {
         if (!sgpu_tri_visible(v, c->W, c->H))
             return;
-        struct sgpu_entry *e = sgl_alloc(c, 3u + !!(flags & SGPU_F_Z) + 3u * !!(flags & SGPU_F_G));
+        const unsigned nu = 3u + !!(flags & SGPU_F_Z) + 3u * !!(flags & SGPU_F_G);
+        /* the packed form is shorter for all but flat triangles with raster fields */
+        const int pack = c->pack_hw && ((flags & SGPU_F_G) || !(rf || pofs));
+        struct sgpu_entry t[SGPU_TRI_MAX_UNITS], *e = pack ? t : sgl_alloc(c, nu);
         if (!e)
             return;
         sgpu_tri_entry_zg(e, v, order, argb, flags, pofs ? z_raw : z, rgb);
@@ -809,6 +812,14 @@ static void emit_tri(struct sgl_ctx *c, const struct sgl_dc *d, const int32_t v[
             /* SGPU_CAPS3_RASTER: the setup copies the fields into its TRAP */
             struct sgpu_raster r = dc_raster(d);
             sgpu_tri_set_raster(e, &r);
+        }
+        if (pack) {
+            struct sgpu_entry p[SGPU_PTRI_MAX_UNITS];
+            const unsigned np = sgpu_tri_pack(p, t);
+            e = sgl_alloc(c, np);
+            if (!e)
+                return;
+            memcpy(e, p, np * sizeof *e);
         }
         c->st.entries++;
         return;
@@ -985,6 +996,7 @@ static void fetch(const uint8_t *base, const struct sgl_array *a, unsigned i, in
 
 static struct sgl_vtx *vbuf;
 static uint32_t *vstamp, stamp_now;
+static uint32_t *vlist;   /* vpass_all: the vertices of a draw call of points or lines, each once */
 static size_t vcap;
 
 static int vbuf_need(size_t n)
@@ -1003,6 +1015,10 @@ static int vbuf_need(size_t n)
         return -1;
     memset(s + vcap, 0, (m - vcap) * sizeof *s);
     vstamp = s;
+    s = realloc(vlist, m * sizeof *s);
+    if (!s)
+        return -1;
+    vlist = s;
     vcap = m;
     return 0;
 }
@@ -1012,16 +1028,59 @@ struct sgl_src {
 };
 
 /* the V-pass of vertex i (array index) into *x: the position. The color follows in vcolor, only if it is used. */
-static void vpass(struct sgl_ctx *c, const struct sgl_src *s, unsigned i, struct sgl_vtx *x)
+static void vpass(const struct sgl_ctx *c, const struct sgl_src *s, unsigned i, struct sgl_vtx *x, struct sgpu_xf_stat *st)
 {
     GLfixed p[4] = { 0, 0, 0, 65536 };
     fetch(s->vp, &c->va, i, 0, p);
     /* the view bits of a valid vertex from the rounded position (as the F-pass of G_HW_XFORM) */
-    x->bad = sgpu_xf_cpu_vertex(&c->xcfg, &c->xo, p, &x->h, &x->oc, &x->s, &c->xst);
+    x->bad = sgpu_xf_cpu_vertex(&c->xcfg, &c->xo, p, &x->h, &x->oc, &x->s, st);
     x->i = i;
     x->lit = 0;
     x->ud_ok = 0;
     x->in_ok = 0;
+}
+
+/* vpass for all vertices of a draw call of points or lines before its strokes, on the threads of the driver: the first n indices
+ * (ix NULL: from first on), each vertex once. The strokes then find them in vbuf. The counters of each part are added. */
+#define VPASS_MIN 64u   /* the smallest part */
+struct vpass_all {
+    struct sgl_ctx *c;
+    const struct sgl_src *s;
+    unsigned lo;
+    struct sgpu_xf_stat st[SGL_PARTS];
+};
+
+static void vpass_part(void *arg, unsigned part, uint32_t i0, uint32_t i1)
+{
+    struct vpass_all *q = arg;
+    struct sgpu_xf_stat st;
+    memset(&st, 0, sizeof st);
+    for (uint32_t i = i0; i < i1; i++)
+        vpass(q->c, q->s, q->lo + vlist[i], &vbuf[vlist[i]], &st);
+    q->st[part] = st;
+}
+
+static void vpass_all(struct sgl_ctx *c, const struct sgl_src *s, const uint8_t *ix, GLenum type, unsigned first, unsigned n,
+                      unsigned lo)
+{
+    unsigned nv = 0;
+    if (n < 2u * VPASS_MIN)
+        return;
+    for (unsigned k = 0; k < n; k++) {
+        const unsigned j = (!ix ? first + k : type == GL_UNSIGNED_BYTE ? ix[k] : ((const uint16_t *)(const void *)ix)[k]) - lo;
+        if (vstamp[j] != stamp_now) {
+            vstamp[j] = stamp_now;
+            vlist[nv++] = j;
+        }
+    }
+    struct vpass_all q;
+    q.c = c, q.s = s, q.lo = lo;
+    const unsigned parts = sgl_par_run(nv, VPASS_MIN, vpass_part, &q);
+    _Static_assert(sizeof(struct sgpu_xf_stat) % sizeof(uint32_t) == 0, "only counters of 32 bits");
+    uint32_t *sum = (uint32_t *)(void *)&c->xst;
+    for (unsigned p = 0; p < parts; p++)
+        for (size_t i = 0; i < sizeof(struct sgpu_xf_stat) / sizeof(uint32_t); i++)
+            sum[i] += ((const uint32_t *)(const void *)&q.st[p])[i];
 }
 
 /* The fog model of a draw call (c->xo.fog): GL_LINEAR, GL_EXP or GL_EXP2 with an affine modelview (eye w = 1). The
@@ -1591,6 +1650,7 @@ struct sgl_squick {
     uint32_t argb;
     uint32_t w0;                /* word 0 of the TRI without the line */
     uint32_t w3, cont;          /* the raster fields (sgpu_tri_set_raster) */
+    int pack;                   /* packed triangles (PTRI), 1 unit less than a TRI without raster fields */
 };
 
 static void stroke_quick_init(const struct sgl_ctx *c, const struct sgl_dc *d, struct sgl_squick *q)
@@ -1607,6 +1667,9 @@ static void stroke_quick_init(const struct sgl_ctx *c, const struct sgl_dc *d, s
         const struct sgpu_raster r = dc_raster(d);
         q->w3 = sgpu_raster_w(&r), q->cont = r.cont & SGPU_RASTER_CONT;
     }
+    q->pack = c->pack_hw && !(q->w3 | q->cont);
+    if (q->pack)
+        q->w0 = (q->w0 & 0xFFFFFFu) | SGPU_OP_PTRI << 24;
 }
 
 static void stroke_quick_color(struct sgl_ctx *c, const struct sgl_dc *d, struct sgl_squick *q, struct sgpu_xf_rgba col)
@@ -1635,7 +1698,7 @@ static void stroke_quick_color(struct sgl_ctx *c, const struct sgl_dc *d, struct
 static void stroke_quick(struct sgl_ctx *c, const struct sgl_dc *d, const struct sgl_squick *q,
                          const int32_t v[4][2], const uint32_t z[4])
 {
-    const unsigned nu = 3u + ((q->w0 & SGPU_F_Z) != 0);
+    const unsigned nu = 3u - (unsigned)q->pack + ((q->w0 & SGPU_F_Z) != 0);
     uint32_t order = d->per_prim ? d->order + d->t : d->order;
     if (order > SGL_ORDER_MAX) {
         order = SGL_ORDER_MAX;
@@ -1652,6 +1715,15 @@ static void stroke_quick(struct sgl_ctx *c, const struct sgl_dc *d, const struct
         struct sgpu_entry *o = sgl_alloc(c, nu);
         if (!o)
             return;
+        if (q->pack) {   /* sgpu_tri_pack, the coordinates are 0 .. SGPU_TRI_VMAX */
+            const uint32_t ay = (uint32_t)a[1];
+            o[0] = (struct sgpu_entry){ { q->w0 | (uint32_t)y0, order << 16, q->argb, (uint32_t)a[0] | ay << 18 } };
+            o[1] = sgpu_cont((uint32_t)b[0] | ay >> 14 << 18, (uint32_t)b[1], (uint32_t)e[0], (uint32_t)e[1]);
+            if (nu == 3)
+                o[2] = sgpu_cont(0, z[0], z[1 + t], z[2 + t]);
+            c->st.entries++;
+            continue;
+        }
         o[0] = (struct sgpu_entry){ { q->w0 | (uint32_t)y0, order << 16, q->argb, q->w3 } };
         o[1] = sgpu_cont(q->cont, (uint32_t)a[0], (uint32_t)a[1], (uint32_t)b[0]);
         o[2] = sgpu_cont(0, (uint32_t)b[1], (uint32_t)e[0], (uint32_t)e[1]);
@@ -1975,10 +2047,10 @@ int sgl_clip_case(const struct sgpu_xf_hw *hw, const struct sgpu_xf_desc *d, con
     for (int k = 0; k < 3; k++) {
         const uint32_t *r = rec[k];
         int32_t p[4] = { (int32_t)r[0], (int32_t)r[1], (int32_t)r[2], 65536 };
-        struct sgpu_xf_hc h = sgpu_xf_matrix(&cfg, &o, p, NULL);
+        struct sgpu_xf_hc h;
         struct sgpu_xf_sv s;
-        oc[k] = sgpu_xf_outcode(&o, &h);
-        if (sgpu_xf_project(&o, &h, &s, NULL))
+        /* the view bits of a valid vertex from its rounded position, as the unit and the software path */
+        if (sgpu_xf_cpu_vertex(&cfg, &o, p, &h, &oc[k], &s, NULL))
             badm |= 1u << k;
         int16_t n[3] = { (int16_t)(r[3] & 0xFFFFu), (int16_t)(r[3] >> 16), (int16_t)(r[4] & 0xFFFFu) };
         struct sgpu_xf_rgba c = { (uint8_t)r[5], (uint8_t)(r[5] >> 8), (uint8_t)(r[5] >> 16), (uint8_t)(r[5] >> 24) };
@@ -2431,6 +2503,8 @@ static void draw_body(struct sgl_ctx *c, GLenum mode, GLint first, GLsizei count
         stroke_planes(c, &sp);
         struct sgl_squick sq;
         stroke_quick_init(c, &d, &sq);
+        /* the vertices of ntri strokes: 2 for each of GL_LINES, 1 for each of GL_POINTS, else all */
+        vpass_all(c, &s, ix, type, (unsigned)first, mode == GL_LINES ? 2u * ntri : mode == GL_POINTS ? ntri : (unsigned)count, lo);
         for (d.t = 0; d.t < ntri; d.t++) {
             struct sgl_vtx *x[2];
             unsigned start = mode == GL_LINES ? 2 * d.t : d.t;
@@ -2442,7 +2516,7 @@ static void draw_body(struct sgl_ctx *c, GLenum mode, GLint first, GLsizei count
                              ((const uint16_t *)(const void *)ix)[n];
                 unsigned j = i - lo;
                 if (vstamp[j] != stamp_now) {
-                    vpass(c, &s, i, &vbuf[j]);
+                    vpass(c, &s, i, &vbuf[j], &c->xst);
                     vstamp[j] = stamp_now;
                 }
                 x[k] = &vbuf[j];
@@ -2478,6 +2552,8 @@ static void draw_body(struct sgl_ctx *c, GLenum mode, GLint first, GLsizei count
         }
         PROF_T(px0);
         c->xf->whole_box = 0;
+        if (!(plain && r->box))
+            c->xf->obox_ok = 0;   /* sgl_xf_outside was not called for this draw call */
         xf_hw = sgl_xf_draw(c, &xc);
         PROF_ADD(SGL_P_XF, px0);
         if (plain && !r->box && c->xf->whole_box) {   /* the box for the next use */
@@ -2530,7 +2606,7 @@ static void draw_body(struct sgl_ctx *c, GLenum mode, GLint first, GLsizei count
                                 : (unsigned)first + n;
                 unsigned j = i - lo;
                 if (vstamp[j] != stamp_now) {
-                    vpass(c, &s, i, &vbuf[j]);
+                    vpass(c, &s, i, &vbuf[j], &c->xst);
                     vstamp[j] = stamp_now;
                 }
                 if (k < 3)
@@ -2753,7 +2829,7 @@ GL_API void GL_APIENTRY glReadPixels(GLint x, GLint y, GLsizei width, GLsizei he
         sgpu_ref_set_pattern(c->pat_hw);
         sgpu_ref_set_stencil_table(c->stencil_bits > 1 ? c->stab : NULL, c->stencil_bits);
     }
-    sgpu_ref_render_caps(l, n, c->W, c->H, ovl, c->caps & SGPU_CAPS_ALL);
+    sgpu_ref_render_caps(l, n, c->W, c->H, ovl, (c->caps & SGPU_CAPS_ALL) | (c->pack_hw ? SGPU_CAPS_PACK_TRI : 0u));
     uint8_t *out = pixels;
     size_t row = ((size_t)width * 4 + (size_t)c->pack_align - 1) / (size_t)c->pack_align * (size_t)c->pack_align;
     for (GLsizei j = 0; j < height; j++)

@@ -75,9 +75,11 @@ entity sgpu_axi3_video is
     G_LINE_SKIP    : boolean  := false;  -- jump of the list fetcher when the active list is full (WALK_LIMIT bit 16)
     G_XF_PORT      : boolean  := false;  -- transform unit with its own AXI master m_xf_axi 
     G_XF_SHARE     : boolean  := false;  -- with G_XF_PORT: the list fetcher reads through m_xf_axi too, m_axi is not used
+    G_XF_B_OPEN    : natural  := 1;      -- with G_XF_SHARE: open read bursts of the transform unit at the shared port
     G_LANE_HAZ     : boolean  := false;  -- fill unit: a word waits for an older word only if both write a common pixel
     G_LATE_LIMIT   : boolean  := false;  -- fewer active objects while the line walker is late (register WALK_LIMIT, needs G_FOUR_LINES)
     G_PACK_TRI     : boolean  := false;  -- packed triangles in the sorted list (needs G_HW_INDEX and G_HW_SETUP)
+    G_PACK_FLAT    : boolean  := false;  -- shorter packed triangles for flat color with Z (needs G_PACK_TRI)
     G_SETUP_STREAM : natural  := 0;      -- streaming triangle setup: number of plane dividers (0: off)
     G_MAX_WIDTH : positive := 1280;
     G_H_ACTIVE  : positive := 1280;
@@ -351,9 +353,11 @@ begin
       G_LINE_SKIP     => G_LINE_SKIP,
       G_XF_PORT       => G_XF_PORT,
       G_XF_SHARE      => G_XF_SHARE,
+      G_XF_B_OPEN     => G_XF_B_OPEN,
       G_LANE_HAZ      => G_LANE_HAZ,
       G_LATE_LIMIT    => G_LATE_LIMIT,
       G_PACK_TRI      => G_PACK_TRI,
+      G_PACK_FLAT     => G_PACK_FLAT,
       G_SETUP_STREAM  => G_SETUP_STREAM,
       G_MAX_WIDTH     => G_MAX_WIDTH,
       G_H_ACTIVE      => G_H_ACTIVE,

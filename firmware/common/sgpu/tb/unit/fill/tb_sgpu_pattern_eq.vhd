@@ -6,11 +6,13 @@ library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 use work.sgpu_pattern_pkg.all;
-entity tb_sgpu_pattern_eq is end entity;
+entity tb_sgpu_pattern_eq is
+  generic (G_SEED : natural := 1; G_OUT_DIR : string := ".");   -- G_OUT_DIR: not used
+end entity;
 architecture sim of tb_sgpu_pattern_eq is
 begin
   process
-    variable lfsr : unsigned(31 downto 0) := x"9E3779B9";
+    variable lfsr : unsigned(31 downto 0) := x"9E3779B9" xor to_unsigned(G_SEED, 32);
     variable u, v, m : unsigned(15 downto 0);
     variable n : natural := 0;
     variable x : unsigned(17 downto 0);

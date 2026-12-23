@@ -10,9 +10,12 @@ set wns [sgpu_wns]
 puts "SGPU post-route hook: WNS $wns ns after post_route_phys_opt_design"
 foreach d {AggressiveExplore AlternateFlowWithRetiming AggressiveFanoutOpt AggressiveExplore} {
   if {$wns >= 0} { break }
+  set before $wns
   phys_opt_design -directive $d
   set wns [sgpu_wns]
   puts "SGPU post-route hook: phys_opt_design -directive $d: WNS $wns ns, WHS [sgpu_whs] ns"
+  # a pass without a gain: the next passes also gave no gain in earlier builds (45 s each)
+  if {$wns <= $before} { break }
 }
 if {$wns < 0} {
   send_msg_id {SGPU 1-1} {CRITICAL WARNING} "SGPU post-route hook: setup not met, WNS $wns ns (bitstream with reservation)"

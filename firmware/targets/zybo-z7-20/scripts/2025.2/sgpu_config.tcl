@@ -50,11 +50,16 @@ set sgpu_config {
   G_XF_FOG_EXP true
   G_POLY_OFFSET true
   G_PACK_TRI true
+  G_PACK_FLAT true
+  G_FAST_CLEAR true
   G_LATE_LIMIT true
   G_LINE_SKIP true
   G_LANE_HAZ true
   G_XF_PORT true
   G_XF_SHARE true
+  G_XF_B_OPEN 4
+  G_XF_B_DYN true
+  G_XF_WMERGE true
 }
 
 # block RAM and DSP places (file in constraints/, empty: free placement)

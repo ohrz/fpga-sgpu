@@ -77,20 +77,13 @@ void sgl_sincos(GLfixed deg, int32_t *s30, int32_t *c30)
         a = -180 * 65536 - a;
         neg_c = 1;
     }
-    int64_t z = a << 8;   /* Q8.24 degrees */
-    int64_t x = 652032874, y = 0;   /* K in Q2.30 */
+    int32_t z = (int32_t)(a * 256);  /* Q8.24 degrees: below 1.51 2^30 */
+    int32_t x = 652032874, y = 0;    /* K in Q2.30: the length of (x, y) grows up to 1.0, thus 32 bits are sufficient */
     for (int i = 0; i < 30; i++) {
-        int64_t xn, yn;
-        if (z >= 0) {
-            xn = x - sra64(y, (unsigned)i);
-            yn = y + sra64(x, (unsigned)i);
-            z -= cordic_atan[i];
-        } else {
-            xn = x + sra64(y, (unsigned)i);
-            yn = y - sra64(x, (unsigned)i);
-            z += cordic_atan[i];
-        }
-        x = xn, y = yn;
+        const int32_t s = z >> 31, dx = x >> i, dy = y >> i;   /* s -1: the other direction, -v = (v ^ s) - s */
+        x -= (dy ^ s) - s;
+        y += (dx ^ s) - s;
+        z -= (cordic_atan[i] ^ s) - s;
     }
     if (x > (1 << 30))
         x = 1 << 30;

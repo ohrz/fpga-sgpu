@@ -67,7 +67,7 @@ begin
   end process tag_p;
   process(clk_i)
     variable k, i, j : natural;
-    variable frac_exp : unsigned(19 downto 0);
+    variable frac_low : unsigned(15 downto 0);
     variable sh : natural range 9 to 24;
   begin
     if rising_edge(clk_i) then
@@ -107,14 +107,15 @@ begin
 
       ip7 <= to_integer(t(23 downto 20));
       underflow <= t(32 downto 24) /= 0;
-      -- At fraction zero, use the endpoint exp2(1) without interpolation.
-      frac_exp := to_unsigned(0, 20) - t(19 downto 0);
-      if t(19 downto 0) = 0 then j := 16;
-      else j := to_integer(frac_exp(19 downto 16)); end if;
-      exp_base7 <= to_unsigned(EXP_TAB(j), 24);
-      if j = 16 then exp_slope <= (others => '0');
-      else exp_slope <= to_unsigned(EXP_TAB(j+1) - EXP_TAB(j), 19); end if;
-      exp_fraction <= frac_exp(15 downto 0);
+      -- The table index is that of 1 - the fraction of t. With the low bits 0 it is not t + 1 (16 for the
+      -- fraction 0: the endpoint exp2(1)), but then the interpolation is 0 with each slope: the slope needs no
+      -- carry and no compare (timing round 2026-12-22).
+      frac_low := to_unsigned(0, 16) - t(15 downto 0);
+      j := to_integer(not t(19 downto 16));
+      exp_slope <= to_unsigned(EXP_TAB(j+1) - EXP_TAB(j), 19);
+      if t(15 downto 0) = 0 then exp_base7 <= to_unsigned(EXP_TAB(j+1), 24);
+      else exp_base7 <= to_unsigned(EXP_TAB(j), 24); end if;
+      exp_fraction <= frac_low;
 
       exp_product <= exp_slope * exp_fraction;
       exp_base8 <= exp_base7;

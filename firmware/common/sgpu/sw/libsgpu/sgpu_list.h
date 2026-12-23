@@ -227,7 +227,8 @@
  *              G_PACK_TRI, doc/ARCHITECTURE.md section 7.9): with the
  *              option, the last pass of the hardware list sort expands an
  *              ITRI into a PTRI and not into a TRI. The list fetcher unpacks
- *              the PTRI, thus the triangle setup gets the same TRI.
+ *              the PTRI, thus the triangle setup gets the same TRI. The sort
+ *              passes a PTRI of the CPU unchanged, as a TRI.
  *              PTRI (SGPU_OP_PTRI, 2 to 4 units, a TRI has 3 to 7):
  *                unit 0  word 0  op, 23:17 flags as TRI, 16 SGPU_F_R (raster
  *                                unit), 12:0 y0
@@ -281,7 +282,9 @@
 #define SGPU_OP_POLY  0x04u   /* polygon (4 to 8 vertices) for the hardware setup, 4 to 7 units (Z: 5 to 7) */
 #define SGPU_OP_ITRI  0x05u   /* indexed triangle, 1 unit (list sort with SGPU_CAPS_HW_INDEX) */
 #define SGPU_OP_IPOLY 0x06u   /* indexed polygon, 2 units (3 with SGPU_F_Z) */
-#define SGPU_OP_PTRI  0x07u   /* packed triangle, 2 to 4 units (sorted list with SGPU_CAPS3_PACK_TRI) */
+#define SGPU_OP_PTRI  0x07u   /* packed triangle, 2 to 4 units (with SGPU_CAPS3_PACK_TRI) */
+#define SGPU_OP_PFLAT 0x08u   /* short packed triangle, only in the sorted list of a hardware with G_PACK_FLAT:
+                               * sgpu_list_unflat() makes the PTRI of it (ARCHITECTURE.md section 7.9) */
 #define SGPU_OP_CONT  0xFFu   /* op field of each unit after unit 0 */
 
 /* indexed entries: banks of vertex records, the bank field in word 0 */
@@ -355,23 +358,42 @@
 /* the transform and light unit writes the polygon offset field into word 2 of the raster unit of an ITRI (descriptor
  * word 55, sgpu_xf.h; needs SGPU_CAPS3_XF_RASTER and SGPU_CAPS3_POFS) */
 #define SGPU_CAPS3_XF_POFS (1u << 23)
-/* G_PACK_TRI: the list sort expands an ITRI into a PTRI (SGPU_OP_PTRI), the list fetcher unpacks it. A driver does
- * not need this bit to draw: the bitstream makes and reads the entries. Only a compare of the sorted list uses it. */
+/* G_PACK_TRI: the list sort expands an ITRI into a PTRI (SGPU_OP_PTRI), the list fetcher unpacks it. With this
+ * bit a driver can also write a PTRI into the unsorted list (sgpuGL does). A TRI is valid with the bit too. */
 #define SGPU_CAPS3_PACK_TRI (1u << 24)
 /* G_LATE_LIMIT: the register WALK_LIMIT. While the line walker is late (a line abort, a line without its overlay) and
  * after the active list was full in the same frame, a line keeps only the first WALK_LIMIT objects in draw order. Thus
  * the walker gets its time back, and only a few lines have no overlay. 0 (reset): no limit. */
 #define SGPU_CAPS3_LATE_LIMIT (1u << 25)
-#define SGPU_R_WALK_LIMIT     0x03Cu   /* rw 15:0, 16 SGPU_WALK_LINE_SKIP */
+#define SGPU_R_WALK_LIMIT     0x03Cu   /* rw 15:0, 16 SGPU_WALK_LINE_SKIP, 17 SGPU_WALK_LATE_SKIP */
 /* G_LINE_SKIP: bit 16 of WALK_LIMIT. When the active list is full, the line walker takes no more new objects of the line
  * (it would drop them), and the list fetcher jumps to the first entry of the next line. 0 (reset): off. */
 #define SGPU_CAPS3_LINE_SKIP  (1u << 26)
 #define SGPU_WALK_LINE_SKIP   (1u << 16)
+/* bit 17 of WALK_LIMIT (G_LINE_SKIP): a line that shows no more spans (after a line abort, or a line without its overlay)
+ * also takes no more new objects when it waits for the list. The objects are missing in the lines below, but these lines
+ * are on time. 0 (reset): off. An older bitstream reads 0 here. */
+#define SGPU_WALK_LATE_SKIP   (1u << 17)
 /* G_XF_COPY: the transform and light unit takes copy descriptors (SGPU_XF_D0_COPY, sgpu_xf.h). Thus entries of the CPU can
  * stand between the entries of the unit, the orders of the input list ascend and the list sort needs one pass. */
 #define SGPU_CAPS3_XF_PORT    (1u << 28)   /* the transform unit has its own AXI port (G_XF_PORT) */
 #define SGPU_CAPS3_XF_SHARE   (1u << 29)   /* with XF_PORT: the list fetcher reads through the port of the unit (G_XF_SHARE) */
 #define SGPU_CAPS3_XF_COPY    (1u << 27)
+/* G_WRITE_BACK: complete pictures at overload (sgpu_write_back.vhd, ARCHITECTURE.md section 23). CTRL bit 13 switches the
+ * mode on. Without the option the bit and the registers read 0. */
+#define SGPU_CAPS3_WRITE_BACK (1u << 30)
+#define SGPU_CTRL_WRITE_BACK  (1u << 13)
+#define SGPU_R_WB_BASE     0x2A0u   /* rw 31:25 address of 32 MiB: picture k = 1 .. 3 at k * 8 MiB; the strips
+                                     * of a picture: 9:6 number (0: none, 2 to 15), 5:0 width in units of 32 pixels */
+#define SGPU_R_WB_STAT     0x2A4u   /* ro SGPU_WB_*, 5:4 the displayed picture, 13:8 pictures on the display (modulo 64) */
+#define SGPU_R_WB_LINE     0x2A8u   /* 12:0 rw core clocks between two display lines; 31:16 ro lines that would be late in the
+                                     * direct mode, CTRL.clear sets it to 0 */
+#define SGPU_WB_DIRECT     0x02u    /* the lines go to the display */
+#define SGPU_WB_SCAN       0x04u    /* the frame buffer reader shows a picture of the SGPU */
+#define SGPU_WB_READY      0x08u    /* a picture waits for the display */
+#define SGPU_WB_BUSY       0x40u
+#define SGPU_WB_ERROR      0x80u    /* a write response other than OKAY */
+#define SGPU_WB_FLIPS(s)   (((s) >> 8) & 63u)
 #define SGPU_PAT_CHECKER   1u   /* (u >> k) ^ (v >> k) odd */
 #define SGPU_PAT_STRIPES   2u   /* coordinate (dir: 0 u, 1 v, 2 u + v, 3 u - v) mod 2^k < w */
 #define SGPU_PAT_GRID      3u   /* u mod 2^k < w or v mod 2^k < w */

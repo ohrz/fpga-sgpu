@@ -9,11 +9,13 @@
 #
 #   sw/build.sh [host|arm|arm64] [target ...]
 #     targets: lib xf (sgpu_xf_check, sgpu_xf_vec, sgpu_xf_hwvec)
-#              gl (sgpugl_check, sgpugl_gears_ref, sgpugl_xf_check)
+#              gl (sgpugl_check, sgpugl_gears_ref, sgpugl_xf_check,
+#              sgpugl_cache_check)
 #              gltest (the OpenGL scenes with sgpuGL), gltest_mesa (the same scenes with the
 #              EGL/GLES of the host), all (default: lib xf gl gltest)
 #              check (host: sgpu_xf_check, mutations, sgpugl_check,
-#              sgpugl_xf_check -n 100, both also with the raster fields)
+#              sgpugl_xf_check -n 100, both also with the raster fields,
+#              sgpugl_cache_check)
 #   Environment:
 #     OUT     output directory (default: sw/build-sgpugl/<host|arm|arm64>)
 #     CC      host compiler (default cc)
@@ -58,7 +60,7 @@ arm64)
     LDL="-lm -lpthread"
     ;;
 *)
-    echo "usage: build.sh [host|arm|arm64] [lib|xf|gl|gltest|gltest_mesa|check|all ...]" >&2
+    echo "usage: build.sh [host|arm|arm64] [lib|xf|gl|gltest|perf|gltest_mesa|check|all ...]" >&2
     exit 1
     ;;
 esac
@@ -101,6 +103,7 @@ gl() {
     prog sgpugl_check tools/sgpugl_check.c "$OUT/libsgpugl.a"
     prog sgpugl_instance_check tools/sgpugl_instance_check.c "$OUT/libsgpugl.a"
     prog sgpugl_xf_check tools/sgpugl_xf_check.c "$OUT/libsgpugl.a"
+    prog sgpugl_cache_check tools/sgpugl_cache_check.c "$OUT/libsgpugl.a"
 }
 
 # pure OpenGL ES 1.1 test scenes (sw/gltests) against sgpuGL; GLSHOW: the show scenes (gl_show.h)
@@ -112,6 +115,12 @@ done
 gltest() {
     [ -f "$OUT/libsgpugl.a" ] || lib
     prog sgpu_gltest gltests/sgpu_gltest.c $GLTESTS "$D/tools/sgpu_scene_gl.c" "$OUT/libsgpugl.a" -I"$D/gltests" -I"$D/tools"
+}
+
+# peak rates on the board: fill rate, triangles, lights (doc/PERFORMANCE.md)
+perf() {
+    [ -f "$OUT/libsgpugl.a" ] || lib
+    prog sgpu_perf tools/sgpu_perf.c "$OUT/libsgpugl.a" -I"$D/gltests"
 }
 
 check() {
@@ -137,11 +146,19 @@ check() {
     XF_EBO=1 "$OUT/sgpugl_xf_check" -n 100
     # raster fields in TRI (SGPU_CAPS3_RASTER) and in the transform unit (SGPU_CAPS3_XF_RASTER), its fog (_XF_FOG, _XF_FOG_EXP)
     SGPU_CHECK_CAPS3=0x00040003 "$OUT/sgpugl_check"
+    # and with packed triangles in the list of the CPU (SGPU_CAPS3_PACK_TRI)
+    SGPU_CHECK_CAPS3=0x01040003 "$OUT/sgpugl_check"
     XF_RASTER=1 XF_FOG=1 SGPU_CAPS2=0xCBD5D820 SGPU_CAPS3=0x003E868F "$OUT/sgpugl_xf_check" -n 40
     # the same with packed triangles in the sorted list (SGPU_CAPS3_PACK_TRI)
     XF_RASTER=1 XF_FOG=1 SGPU_CAPS2=0xCBD5D820 SGPU_CAPS3=0x013E868F "$OUT/sgpugl_xf_check" -n 40
     # and with copy descriptors for the entries of the CPU (SGPU_CAPS3_XF_COPY)
     XF_RASTER=1 XF_FOG=1 SGPU_CAPS2=0xCBD5D820 SGPU_CAPS3=0x093E868F "$OUT/sgpugl_xf_check" -n 40
+    # the records that stay over frames: each way to change their sources, also with a record ring that is too small, with
+    # one thread, and with the options of the Zybo bitstream
+    ZC="SGPU_REF_SIZE=640x360 SGPU_CAPS=0x0800e8df SGPU_CAPS2=0xfbf5d820 SGPU_CAPS3=0x3FFE8007"
+    env $ZC "$OUT/sgpugl_cache_check"
+    env $ZC SGPU_XF_CACHE_BYTES=700000 "$OUT/sgpugl_cache_check"
+    env $ZC SGPU_THREADS=1 "$OUT/sgpugl_cache_check"
     prog sgpu_math_check tools/sgpu_math_check.c "$D/libsgpu/sgpu_xf.c"
     "$OUT/sgpu_math_check"
 }
@@ -152,12 +169,13 @@ for t in $TARGETS; do
     xf) xf ;;
     gl) gl ;;
     gltest) gltest ;;
+    perf) perf ;;
     gltest_mesa)
         [ "$MODE" = host ] || { echo "gltest_mesa requires the host build" >&2; exit 1; }
         prog sgpu_gltest_mesa gltests/sgpu_gltest.c $GLTESTS -I"$D/gltests" -DSGPU_SYSTEM_GLES -lEGL -lGLESv1_CM
         ;;
     check) check ;;
-    all) lib; xf; gl; gltest ;;
+    all) lib; xf; gl; gltest; perf ;;
     *) echo "build.sh: unknown target $t" >&2; exit 1 ;;
     esac
 done

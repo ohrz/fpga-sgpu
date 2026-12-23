@@ -35,6 +35,7 @@ struct sgl_frame {
     size_t vb_words;
     /* G_HW_XFORM: the job of the transform and light unit (gl_backend_hw.c), NULL or no descriptor: none */
     struct sgl_xf_frame *xf;
+    int opaque;                     /* the frame covers the screen: a full glClear, a surface without alpha */
 };
 
 struct sgl_backend {

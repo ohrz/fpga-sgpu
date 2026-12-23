@@ -36,6 +36,14 @@
 --   boundary, open bursts while the data FIFO (64 beats) has space for
 --   them. Write engine: one burst of 2 beats for each unit, at most 32
 --   bursts without a response.
+--   G_WMERGE: write bursts of up to 64 bytes. The units go into blocks of 4
+--   units (64 bytes, aligned) in LUTRAM in place of the write FIFO: a ring of
+--   4 blocks for the OUT16 records (stream 1) and one for the output list and
+--   the clip records (stream 0). A block has consecutive addresses. It is
+--   closed at its last unit, by a unit of its stream at another address, or
+--   in S_DRAIN, and goes out as one burst of 2 to 8 beats. A block at the end
+--   of the job is thus sent before done_o, as all other writes. The blocks of
+--   a stream stay in order; the two streams have no common address.
 --   G_DPIPE: the F-pass of a descriptor works on its own copy of the object
 --   (fobj) while D and V of the next descriptor run; the F-passes stay in
 --   order, and F starts after the V of its descriptor. The vertex store is a
@@ -97,7 +105,9 @@ entity sgpu_xf_seq is
     G_FOG_EXP     : boolean := false;     -- SGPU_XF_D0_FOGM: GL_EXP and GL_EXP2 by the fog table (needs G_FOG)
     G_POFS        : boolean := false;     -- word 55: the polygon offset field into word 2 of the raster unit (needs G_RASTER)
     G_FCHASE      : boolean := false;     -- the F-pass follows the V-pass of the same descriptor (needs G_DPIPE)
-    G_COPY        : boolean := false      -- copy descriptors: units from the memory into the output list
+    G_COPY        : boolean := false;     -- copy descriptors: units from the memory into the output list
+    G_PACK_FLAT   : boolean := false;   -- the F-pass writes IFLAT in place of ITRI for a small flat triangle
+    G_WMERGE      : boolean := false    -- write bursts of up to 4 units (64 bytes) in place of one burst for each unit
     );
   port (
     clk_i     : in  std_logic;
@@ -116,8 +126,12 @@ entity sgpu_xf_seq is
     clip_held_o : out std_logic := '0';
     axi_err_o : out std_logic_vector(7 downto 0);
     -- counters of the last job: 0 units, 1 clip units, 2 clks, 3 .. 14 sgpu_xf_stat, 15 err, 16 idx_bad,
-    -- 17 lost, 18 objects, 19 vclks, 20 fclks (32 bits each, counter k in bits 32 k + 31 .. 32 k)
-    cnt_o     : out std_logic_vector(21*32-1 downto 0);
+    -- 17 lost, 18 objects, 19 vclks, 20 fclks, 21 .. 24 profile of the V-pass (G_PROFILE: wait for the input, work,
+    -- wait for the output, bus transfer during the work). Counter k is read with cnt_a_i = 5 + k (as the
+    -- addresses of sgpu_axil_regs) and cnt_rd_i = 1; cnt_o is valid one clock later
+    cnt_rd_i  : in  std_logic;
+    cnt_a_i   : in  unsigned(4 downto 0);
+    cnt_o     : out std_logic_vector(31 downto 0);
     -- bus
     req_o     : out std_logic;
     grant_i   : in  std_logic;
@@ -149,8 +163,7 @@ entity sgpu_xf_seq is
     m_wready_i  : in  std_logic;
     m_bresp_i   : in  std_logic_vector(1 downto 0);
     m_bvalid_i  : in  std_logic;
-    m_bready_o  : out std_logic;
-    v_profile_o : out std_logic_vector(127 downto 0) := (others => '0')
+    m_bready_o  : out std_logic
     );
 end entity sgpu_xf_seq;
 
@@ -171,6 +184,9 @@ architecture rtl of sgpu_xf_seq is
   signal nobj     : unsigned(16 downto 0) := (others => '0');
   signal chain    : std_logic := '0';
   signal n_units    : unsigned(31 downto 0) := (others => '0');
+  -- the check of the reserved fields of a beat of EXT or EXT2 as a register (it was the longest path); obj.rsv
+  -- collects it with the next beat, the state after the last beat reads both
+  signal rsv_p : std_logic_vector(7 downto 0) := (others => '0');
   signal wsel     : std_logic_vector(0 to 31) := (others => '0');   -- word pair of the next beat
   signal dl_we    : std_logic_vector(0 to 2) := (others => '0');    -- light words (descriptor 32 .. 55, EXT 8 .. 31) to sgpu_xf_light
   signal dl_k     : xf_u4_arr(0 to 2) := (others => (others => '0'));
@@ -191,9 +207,15 @@ architecture rtl of sgpu_xf_seq is
   signal req      : std_logic := '0';
   signal axi_err  : std_logic_vector(7 downto 0) := (others => '0');
 
-  type cnt_arr is array (0 to 20) of unsigned(31 downto 0);
-  signal cnt      : cnt_arr := (others => (others => '0'));
-  signal cnt19_n  : std_logic := '0';
+  -- counters 2 .. 24 in sgpu_cnt_bank (its entry 5 + k): the increments of the clock before. Counters 0 and 1 are
+  -- n_units and clip_units
+  type inc_arr is array (0 to 24) of unsigned(2 downto 0);
+  signal inc      : inc_arr := (others => (others => '0'));
+  signal cnt_inc  : std_logic_vector(3*32-1 downto 0) := (others => '0');
+  signal cnt_clr  : std_logic;
+  signal cnt_q    : std_logic_vector(31 downto 0);
+  signal cnt_sel  : std_logic_vector(1 downto 0) := "00";            -- read of n_units, clip_units
+  signal lost_any : std_logic := '0';                                -- counter 17 is not 0
 
   -- read engine
   -- streams: 0 (descriptors, records; the indices too without G_DPIPE), 1 (G_DPIPE: the indices)
@@ -244,6 +266,11 @@ architecture rtl of sgpu_xf_seq is
   signal wf_x, wf_qx : std_logic_vector(75 downto 0) := (others => '0');
   signal wf_fd, wf_fq : std_logic_vector(159 + C_WX downto 0);
   signal wf_level : natural range 0 to C_WFIFO;
+  signal wf_room : std_logic;            -- wf_level < C_WFIFO - 1
+  -- room for a write of the V-pass, of the F-pass or a copy. The END unit: room_f, or a free place of the write FIFO
+  signal room_v, room_f : std_logic;
+  signal w_open  : std_logic;            -- G_WMERGE: a block or a beat waits
+  signal aw_len  : std_logic_vector(2 downto 0);                     -- beats of the burst - 1
   signal wu       : std_logic_vector(159 downto 0) := (others => '0');
   signal r_pend   : std_logic := '0';
   signal l_fog, vl_fog, fog_we : std_logic := '0';                   -- G_FOG: fog of the vertex, fog factor
@@ -272,10 +299,6 @@ architecture rtl of sgpu_xf_seq is
   signal v_ovf_in : unsigned(1 downto 0);
   signal v_ovf_mat : unsigned(2 downto 0);
   signal v_why    : unsigned(1 downto 0);
-  signal vo_r, vo_far : std_logic := '0';                             -- v_out_ready and status, one clock later
-  signal vo_ovf_in : unsigned(1 downto 0) := (others => '0');
-  signal vo_ovf_mat : unsigned(2 downto 0) := (others => '0');
-  signal vo_why   : unsigned(1 downto 0) := (others => '0');
   signal back_ph  : std_logic := '0';
   signal vs_we    : std_logic;
 
@@ -370,7 +393,8 @@ begin
 
   fpass : entity work.sgpu_xf_fpass
     generic map (G_VSTORE_LOG2 => G_VSTORE_LOG2, G_TWO_SIDE => G_TWO_SIDE, G_VALPHA => G_VALPHA,
-                 G_ZFUNC => G_ZFUNC, G_ALPHA_TEST => G_ALPHA_TEST, G_CLIPX => G_CLIPX, G_FCHASE => G_FCHASE)
+                 G_ZFUNC => G_ZFUNC, G_ALPHA_TEST => G_ALPHA_TEST, G_CLIPX => G_CLIPX, G_FCHASE => G_FCHASE,
+                 G_PACK_FLAT => G_PACK_FLAT)
     port map (
       clk_i => clk_i, rst_i => rst_i, obj_i => fobj, start_i => f_start_r, busy_o => f_busy,
       vs_base_i => fbase, vs_open_i => f_open, vs_n_i => rout(G_VSTORE_LOG2 downto 0), vs_we_i => vs_we, vs_addr_i => vs_addr, vs_valid_i => not v_bad,
@@ -404,16 +428,6 @@ begin
     ix_q  <= rf_q;
     own_s <= 0;
   end generate ix_g;
-
-  wfifo : entity work.sgpu_fifo
-    generic map (G_WIDTH => 160 + C_WX, G_DEPTH => C_WFIFO)
-    port map (clk_i => clk_i, rst_i => rst_i, clr_i => '0', wr_i => wf_wr, d_i => wf_fd, full_o => wf_full,
-              rd_i => wf_rd, valid_o => wf_v, q_o => wf_fq, level_o => wf_level);
-  wf_fd <= wf_x(C_WX - 1 downto 0) & wf_d when G_RASTER else wf_d;
-  wf_q  <= wf_fq(159 downto 0);
-  wf_qx_g : if G_RASTER generate
-    wf_qx(C_WX - 1 downto 0) <= wf_fq(159 + C_WX downto 160);
-  end generate wf_qx_g;
 
   ---------------------------------------------------------------------------
   -- read engine
@@ -567,67 +581,265 @@ begin
   ---------------------------------------------------------------------------
   -- write engine
   ---------------------------------------------------------------------------
-  wf_rd <= '1' when wf_v = '1' and aw_pend = '0' and w_cnt = 0 and r_pend = '0' and bo < C_MAX_B and grant_i = '1'
-           else '0';
+  units_g : if not G_WMERGE generate
+    wfifo : entity work.sgpu_fifo
+      generic map (G_WIDTH => 160 + C_WX, G_DEPTH => C_WFIFO)
+      port map (clk_i => clk_i, rst_i => rst_i, clr_i => '0', wr_i => wf_wr, d_i => wf_fd, full_o => wf_full,
+                rd_i => wf_rd, valid_o => wf_v, q_o => wf_fq, level_o => wf_level, room_o => wf_room);
+    wf_fd <= wf_x(C_WX - 1 downto 0) & wf_d when G_RASTER else wf_d;
+    wf_q  <= wf_fq(159 downto 0);
+    wf_qx_g : if G_RASTER generate
+      wf_qx(C_WX - 1 downto 0) <= wf_fq(159 + C_WX downto 160);
+    end generate wf_qx_g;
+    room_v <= wf_room;
+    room_f <= wf_room;
 
-  wr_p : process(clk_i)
-    variable inc, dec : natural range 0 to 1;
-  begin
-    if rising_edge(clk_i) then
-      inc := 0;
-      dec := 0;
-      if wf_rd = '1' then
-        wu      <= wf_q;
-        aw_pend <= '1';
-        w_cnt   <= 2;
-        inc     := 1;
-        if G_RASTER then
-          r_pend <= wf_qx(51);
-          r_unit <= wf_qx(75 downto 52) & wf_qx(50 downto 0);
+    wf_rd <= '1' when wf_v = '1' and aw_pend = '0' and w_cnt = 0 and r_pend = '0' and bo < C_MAX_B and grant_i = '1'
+             else '0';
+
+    wr_p : process(clk_i)
+      variable inc, dec : natural range 0 to 1;
+    begin
+      if rising_edge(clk_i) then
+        inc := 0;
+        dec := 0;
+        if wf_rd = '1' then
+          wu      <= wf_q;
+          aw_pend <= '1';
+          w_cnt   <= 2;
+          inc     := 1;
+          if G_RASTER then
+            r_pend <= wf_qx(51);
+            r_unit <= wf_qx(75 downto 52) & wf_qx(50 downto 0);
+          end if;
+        elsif G_RASTER and r_pend = '1' and aw_pend = '0' and w_cnt = 0 and bo < C_MAX_B and grant_i = '1' then
+          -- the raster unit at the next unit (a burst of its own: no 4 KiB crossing)
+          wu(159 downto 128) <= std_logic_vector(unsigned(wu(159 downto 128)) + 16);
+          wu(127 downto 0)   <= x"00000000" & x"00" & r_unit(74 downto 51) & "00000" & r_unit(26 downto 0)
+                                & x"FF" & r_unit(50 downto 27);
+          r_pend  <= '0';
+          aw_pend <= '1';
+          w_cnt   <= 2;
+          inc     := 1;
+        else
+          if aw_pend = '1' and m_awready_i = '1' then
+            aw_pend <= '0';
+          end if;
+          if w_cnt /= 0 and m_wready_i = '1' then
+            w_cnt <= w_cnt - 1;
+          end if;
         end if;
-      elsif G_RASTER and r_pend = '1' and aw_pend = '0' and w_cnt = 0 and bo < C_MAX_B and grant_i = '1' then
-        -- the raster unit at the next unit (a burst of its own: no 4 KiB crossing)
-        wu(159 downto 128) <= std_logic_vector(unsigned(wu(159 downto 128)) + 16);
-        wu(127 downto 0)   <= x"00000000" & x"00" & r_unit(74 downto 51) & "00000" & r_unit(26 downto 0)
-                              & x"FF" & r_unit(50 downto 27);
-        r_pend  <= '0';
-        aw_pend <= '1';
-        w_cnt   <= 2;
-        inc     := 1;
-      else
+        if m_bvalid_i = '1' then
+          dec := 1;
+        end if;
+        bo <= bo + inc - dec;
+        if rst_i = '1' then
+          aw_pend <= '0';
+          w_cnt   <= 0;
+          bo      <= 0;
+          r_pend  <= '0';
+        end if;
+      end if;
+    end process wr_p;
+
+    wr_idle     <= '1' when wf_v = '0' and aw_pend = '0' and w_cnt = 0 and bo = 0 and r_pend = '0' else '0';
+    aw_len      <= "001";
+    m_wdata_o   <= wu(63 downto 0) when w_cnt = 2 else wu(127 downto 64);
+    m_wlast_o   <= '1' when w_cnt = 1 else '0';
+    m_wvalid_o  <= '1' when w_cnt /= 0 else '0';
+  end generate units_g;
+
+  blocks_g : if G_WMERGE generate
+    -- block 0 .. 3: stream 0, 4 .. 7: stream 1
+    type unit_ram_t is array (0 to 31) of std_logic_vector(127 downto 0);
+    type first_ram_t is array (0 to 7) of std_logic_vector(27 downto 0);
+    type last_ram_t is array (0 to 7) of std_logic_vector(1 downto 0);
+    type u2_arr is array (0 to 1) of unsigned(1 downto 0);
+    type u28_arr is array (0 to 1) of unsigned(27 downto 0);
+    signal unit_ram  : unit_ram_t := (others => (others => '0'));
+    signal first_ram : first_ram_t := (others => (others => '0'));   -- unit address of the first unit of a block
+    signal last_ram  : last_ram_t := (others => (others => '0'));    -- place of its last unit
+    attribute ram_style : string;
+    attribute ram_style of unit_ram, first_ram, last_ram : signal is "distributed";
+    signal wp, rp    : u2_arr := (others => "00");                   -- the block to fill, to send
+    signal next_a    : u28_arr := (others => (others => '0'));       -- unit address after the last unit of a stream
+    signal opened    : std_logic_vector(0 to 1) := "00";             -- block wp has a unit and is not closed
+    signal closed    : std_logic_vector(0 to 7) := x"00";            -- to send, or its beats are in work
+    signal room      : std_logic_vector(0 to 1) := "00";
+    -- the unit to store (a register: timing)
+    signal in_v, in_r : std_logic := '0';                            -- in_r: its raster unit comes next
+    signal in_d      : std_logic_vector(159 downto 0) := (others => '0');
+    signal in_s      : natural range 0 to 1;
+    signal in_new    : std_logic;                                    -- it starts a block
+    signal in_b      : unsigned(1 downto 0);                         -- its block
+    -- the burst
+    signal go, step  : std_logic;
+    signal run       : std_logic := '0';                             -- beats to read from the block
+    signal sel, cur  : natural range 0 to 1 := 0;                    -- stream of the next burst, of this burst
+    signal pos, lpos : unsigned(1 downto 0) := "00";
+    signal high      : std_logic := '0';                             -- second beat of a unit
+    signal beat_v, beat_l : std_logic := '0';
+    signal beat      : std_logic_vector(63 downto 0) := (others => '0');
+    signal len_u     : unsigned(1 downto 0) := "00";                 -- units of the burst - 1
+  begin
+    in_s   <= 1 when in_d(128) = '1' else 0;
+    in_new <= '1' when opened(in_s) = '0' or unsigned(in_d(159 downto 132)) /= next_a(in_s) else '0';
+    in_b   <= wp(in_s) + 1 when opened(in_s) = '1' and in_new = '1' else wp(in_s);
+
+    step <= not beat_v or m_wready_i;
+    -- the streams in turns when both have a block
+    sel  <= 0 when closed(to_integer(rp(0))) = '1' and (closed(4 + to_integer(rp(1))) = '0' or cur = 1) else 1;
+    go   <= '1' when run = '0' and closed(4 * sel + to_integer(rp(sel))) = '1' and grant_i = '1' and bo < C_MAX_B
+                     and (aw_pend = '0' or m_awready_i = '1') else '0';
+
+    wr_p : process(clk_i)
+      variable inc, dec : natural range 0 to 1;
+      variable u        : std_logic_vector(127 downto 0);
+      variable first    : unsigned(27 downto 0);
+      variable last     : unsigned(1 downto 0);
+    begin
+      if rising_edge(clk_i) then
+        inc := 0;
+        dec := 0;
+        -- the input register, then the raster unit at the next address (room is 0 in this clock)
+        in_v <= wf_wr or in_r;
+        in_r <= '0';
+        in_d <= wf_d;
+        if G_RASTER then
+          in_r   <= wf_wr and wf_x(51);
+          r_unit <= wf_x(75 downto 52) & wf_x(50 downto 0);
+          if in_r = '1' then
+            in_d <= std_logic_vector(unsigned(in_d(159 downto 132)) + 1) & "0000"
+                    & x"00000000" & x"00" & r_unit(74 downto 51) & "00000" & r_unit(26 downto 0)
+                    & x"FF" & r_unit(50 downto 27);
+          end if;
+        end if;
+
+        -- store it
+        if in_v = '1' then
+          unit_ram(16 * in_s + 4 * to_integer(in_b) + to_integer(unsigned(in_d(133 downto 132)))) <= in_d(127 downto 0);
+          last_ram(4 * in_s + to_integer(in_b)) <= in_d(133 downto 132);
+          if in_new = '1' then
+            first_ram(4 * in_s + to_integer(in_b)) <= in_d(159 downto 132);
+            if opened(in_s) = '1' then
+              closed(4 * in_s + to_integer(wp(in_s))) <= '1';
+            end if;
+          end if;
+          next_a(in_s) <= unsigned(in_d(159 downto 132)) + 1;
+          if in_d(133 downto 132) = "11" then
+            opened(in_s) <= '0';
+            closed(4 * in_s + to_integer(in_b)) <= '1';
+            wp(in_s)     <= in_b + 1;
+          else
+            opened(in_s) <= '1';
+            wp(in_s)     <= in_b;
+          end if;
+        elsif st = S_DRAIN then
+          -- the end of the job: no other unit comes, send the open blocks
+          for k in 0 to 1 loop
+            if opened(k) = '1' then
+              opened(k) <= '0';
+              closed(4 * k + to_integer(wp(k))) <= '1';
+              wp(k)     <= wp(k) + 1;
+            end if;
+          end loop;
+        end if;
+        -- Room: two free blocks after wp are enough for two writes in consecutive clocks. After a stored unit the
+        -- values are one clock late, thus no room then
+        for k in 0 to 1 loop
+          room(k) <= not closed(4 * k + to_integer(wp(k) + 1)) and not closed(4 * k + to_integer(wp(k) + 2)) and not in_v;
+          if G_RASTER and wf_wr = '1' and wf_x(51) = '1' then
+            room(k) <= '0';
+          end if;
+        end loop;
+
+        -- the bursts
         if aw_pend = '1' and m_awready_i = '1' then
           aw_pend <= '0';
         end if;
-        if w_cnt /= 0 and m_wready_i = '1' then
-          w_cnt <= w_cnt - 1;
+        if step = '1' then
+          beat_v <= run;
+          beat_l <= '0';
+          u      := unit_ram(16 * cur + 4 * to_integer(rp(cur)) + to_integer(pos));
+          beat   <= u(63 downto 0);
+          if high = '1' then
+            beat <= u(127 downto 64);
+          end if;
+          if run = '1' then
+            high <= not high;
+            if high = '1' then
+              pos <= pos + 1;
+              if pos = lpos then
+                beat_l  <= '1';
+                run     <= '0';
+                closed(4 * cur + to_integer(rp(cur))) <= '0';
+                rp(cur) <= rp(cur) + 1;
+              end if;
+            end if;
+          end if;
+        end if;
+        if go = '1' then
+          first := unsigned(first_ram(4 * sel + to_integer(rp(sel))));
+          last  := unsigned(last_ram(4 * sel + to_integer(rp(sel))));
+          wu(159 downto 128) <= std_logic_vector(first) & "0000";
+          len_u   <= last - first(1 downto 0);
+          pos     <= first(1 downto 0);
+          lpos    <= last;
+          cur     <= sel;
+          run     <= '1';
+          high    <= '0';
+          aw_pend <= '1';
+          inc     := 1;
+        end if;
+        if m_bvalid_i = '1' then
+          dec := 1;
+        end if;
+        bo <= bo + inc - dec;
+        if rst_i = '1' then
+          in_v    <= '0';
+          in_r    <= '0';
+          opened  <= "00";
+          closed  <= x"00";
+          wp      <= (others => "00");
+          rp      <= (others => "00");
+          run     <= '0';
+          beat_v  <= '0';
+          aw_pend <= '0';
+          bo      <= 0;
         end if;
       end if;
-      if m_bvalid_i = '1' then
-        dec := 1;
-      end if;
-      bo <= bo + inc - dec;
-      if rst_i = '1' then
-        aw_pend <= '0';
-        w_cnt   <= 0;
-        bo      <= 0;
-        r_pend  <= '0';
-      end if;
-    end if;
-  end process wr_p;
+    end process wr_p;
 
-  wr_idle <= '1' when wf_v = '0' and aw_pend = '0' and w_cnt = 0 and bo = 0 and r_pend = '0' else '0';
+    -- pragma translate_off
+    chk_p : process(clk_i)
+    begin
+      if rising_edge(clk_i) and rst_i = '0' then
+        assert not (wf_wr = '1' and in_r = '1') report "sgpu_xf_seq: a write in the clock of a raster unit" severity failure;
+        assert not (in_v = '1' and closed(4 * in_s + to_integer(in_b)) = '1')
+          report "sgpu_xf_seq: a write into a closed block" severity failure;
+        assert not (st = S_DONE and w_open = '1') report "sgpu_xf_seq: done with an open block" severity failure;
+      end if;
+    end process chk_p;
+    -- pragma translate_on
+
+    room_v     <= room(1);
+    room_f     <= room(0);
+    w_open     <= '1' when in_v = '1' or opened /= "00" or closed /= x"00" or beat_v = '1' else '0';
+    wr_idle    <= '1' when w_open = '0' and aw_pend = '0' and bo = 0 else '0';
+    aw_len     <= std_logic_vector(len_u) & '1';
+    m_wdata_o  <= beat;
+    m_wlast_o  <= beat_l;
+    m_wvalid_o <= beat_v;
+  end generate blocks_g;
 
   m_awaddr_o  <= wu(159 downto 128);
-  m_awlen_o   <= x"01";
+  m_awlen_o   <= "00000" & aw_len;
   m_awsize_o  <= "011";
   m_awburst_o <= "01";
   m_awcache_o <= "0011";
   m_awprot_o  <= "000";
   m_awvalid_o <= aw_pend;
-  m_wdata_o   <= wu(63 downto 0) when w_cnt = 2 else wu(127 downto 64);
   m_wstrb_o   <= x"FF";
-  m_wlast_o   <= '1' when w_cnt = 1 else '0';
-  m_wvalid_o  <= '1' when w_cnt /= 0 else '0';
   m_bready_o  <= '1';
 
   ---------------------------------------------------------------------------
@@ -635,7 +847,7 @@ begin
   ---------------------------------------------------------------------------
   -- V: the front record, then (two banks) the back record; the store with the front record
   -- (G_DPIPE: the write of an ITRI unit or of a clip record first)
-  v_go        <= '1' when st = S_VRUN and v_out_valid = '1' and wf_level < C_WFIFO - 1
+  v_go        <= '1' when st = S_VRUN and v_out_valid = '1' and room_v = '1'
                           and (not G_DPIPE or (clip_write = '0' and it_wr = '0')) else '0';
   v_out_ready <= '1' when v_go = '1' and (not two_banks or back_ph = '1') else '0';
   vs_we       <= '1' when v_go = '1' and back_ph = '0' else '0';
@@ -643,10 +855,10 @@ begin
   -- F: take an ITRI unit (write or lost)
   it_lost    <= lost3_r when G_RASTER and fobj.raster = '1' else lost_r;
   f_run      <= '1' when (not G_DPIPE and (st = S_FRUN or st = S_FWAIT)) or (G_DPIPE and fst /= FP_IDLE) else '0';
-  it_take    <= '1' when f_run = '1' and f_it_valid = '1' and (it_lost = '1' or wf_level < C_WFIFO - 1) else '0';
+  it_take    <= '1' when f_run = '1' and f_it_valid = '1' and (it_lost = '1' or room_f = '1') else '0';
   it_wr      <= it_take and not it_lost;
   f_it_ready <= it_take;
-  clip_ready <= '1' when clip_room = '0' or wf_level < C_WFIFO - 1 else '0';
+  clip_ready <= '1' when clip_room = '0' or room_f = '1' else '0';
   clip_write <= '1' when G_CLIPLIST and fobj.clip = '1' and f_clip = '1'
                  and clip_room = '1' else '0';
   clip_held_o <= clip_held when G_CLIPLIST else '0';
@@ -700,10 +912,10 @@ begin
   -- sources are then mutually exclusive by v_req and its two exclusions, and the choice of the data
   -- can test the clip record and the ITRI unit first: the same result, but the data and the write
   -- enable do not wait for v_go (which waits for it_wr, the F-pass state and the FIFO level).
-  v_req <= '1' when st = S_VRUN and v_out_valid = '1' and wf_level < C_WFIFO - 1 else '0';
+  v_req <= '1' when st = S_VRUN and v_out_valid = '1' and room_v = '1' else '0';
 
   -- a unit of a copy descriptor is complete: write it, or count it as lost
-  cp_take <= '1' when G_COPY and st = S_COPY and rec_full = '1' and (lost_r = '1' or wf_level < C_WFIFO - 1) else '0';
+  cp_take <= '1' when G_COPY and st = S_COPY and rec_full = '1' and (lost_r = '1' or room_f = '1') else '0';
   cp_wr   <= cp_take and not lost_r;
   v_in_valid <= '0' when G_COPY and st = S_COPY else rec_full;
 
@@ -730,10 +942,13 @@ begin
         else
           wf_d <= std_logic_vector(ba_r) & std_logic_vector(v_alpha) & v_cb & v_z & v_y & v_x;
         end if;
+        if G_WMERGE then
+          wf_d(128) <= '1';   -- the address bits 3:0 are 0: here the stream of the records
+        end if;
       elsif cp_wr = '1' then
         wf_wr <= '1';
         wf_d <= std_logic_vector(ua_r) & rec(127 downto 0);
-      elsif st = S_END and end_r = '1' and wf_level < C_WFIFO then
+      elsif st = S_END and end_r = '1' and ((G_WMERGE and room_f = '1') or (not G_WMERGE and wf_level < C_WFIFO)) then
         wf_wr <= '1';
         wf_d <= std_logic_vector(ua_r) & x"00000000000000000000000000000000";
       end if;
@@ -743,6 +958,9 @@ begin
         wf_d <= std_logic_vector(fa_r) & std_logic_vector(v_alpha) & v_cf & v_z & v_y & v_x;
       else
         wf_d <= std_logic_vector(ba_r) & std_logic_vector(v_alpha) & v_cb & v_z & v_y & v_x;
+      end if;
+      if G_WMERGE then
+        wf_d(128) <= '1';   -- the address bits 3:0 are 0: here the stream of the records
       end if;
     elsif clip_write = '1' then
       wf_wr <= '1';
@@ -757,7 +975,7 @@ begin
     elsif cp_wr = '1' then
       wf_wr <= '1';
       wf_d <= std_logic_vector(ua_r) & rec(127 downto 0);
-    elsif st = S_END and end_r = '1' and wf_level < C_WFIFO then
+    elsif st = S_END and end_r = '1' and ((G_WMERGE and room_f = '1') or (not G_WMERGE and wf_level < C_WFIFO)) then
       wf_wr <= '1';
       wf_d <= std_logic_vector(ua_r) & x"00000000000000000000000000000000";
     end if;
@@ -813,7 +1031,7 @@ begin
   -- sequencer
   ---------------------------------------------------------------------------
   seq_p : process(clk_i)
-    variable o     : xf_obj_t;
+    variable o, ot : xf_obj_t;
     variable kx    : natural range 0 to 7;
     variable any_v : std_logic;
     variable bytes : unsigned(35 downto 0);
@@ -845,20 +1063,15 @@ begin
       mw_we     <= (others => '0');
       ext2_we   <= '0';
 
+      inc(2 to 20) <= (others => "000");
       if st /= S_IDLE then
-        cnt(2) <= cnt(2) + 1;
+        inc(2) <= "001";
       end if;
-      -- the V-pass clocks one clock later (v_wait, an add and a compare of the record counts, drove the 32
-      -- enables of the counter); the job ends several clocks after S_V
-      cnt19_n <= '0';
       if (st = S_V and v_wait = '0') or st = S_VRUN then
-        cnt19_n <= '1';
-      end if;
-      if cnt19_n = '1' then
-        cnt(19) <= cnt(19) + 1;
+        inc(19) <= "001";
       end if;
       if st = S_F or st = S_FRUN or st = S_FWAIT or (G_DPIPE and fst /= FP_IDLE) then
-        cnt(20) <= cnt(20) + 1;
+        inc(20) <= "001";
       end if;
 
       -- V-pass records: assemble the beats
@@ -884,7 +1097,8 @@ begin
           rec_full <= '0';
           rin      <= rin - 1;             -- the units to copy
           if lost_r = '1' then
-            cnt(17) <= cnt(17) + 1;
+            inc(17)  <= "001";
+            lost_any <= '1';
           else
             n_units <= n_units + 1;
           end if;
@@ -906,37 +1120,31 @@ begin
           rout   <= rout + 1;
         end if;
       end if;
-      -- the counters of the V-pass output one clock later (a register of v_out_ready and of the
-      -- status: their clock enable does not wait for v_go)
-      vo_r       <= v_out_ready;
-      vo_ovf_in  <= v_ovf_in;
-      vo_ovf_mat <= v_ovf_mat;
-      vo_why     <= v_why;
-      vo_far     <= v_far;
-      if vo_r = '1' then
-        cnt(3) <= cnt(3) + 1;
-        cnt(4) <= cnt(4) + vo_ovf_in;
-        cnt(5) <= cnt(5) + vo_ovf_mat;
-        if vo_why = "01" then cnt(6) <= cnt(6) + 1; end if;
-        if vo_why = "10" then cnt(7) <= cnt(7) + 1; end if;
-        if vo_why = "11" then cnt(8) <= cnt(8) + 1; end if;
-        if vo_far = '1' then cnt(9) <= cnt(9) + 1; end if;
+      -- the counters of the V-pass output
+      if v_out_ready = '1' then
+        inc(3) <= "001";
+        inc(4) <= '0' & v_ovf_in;
+        inc(5) <= v_ovf_mat;
+        if v_why = "01" then inc(6) <= "001"; end if;
+        if v_why = "10" then inc(7) <= "001"; end if;
+        if v_why = "11" then inc(8) <= "001"; end if;
+        if v_far = '1' then inc(9) <= "001"; end if;
       end if;
 
       -- F-pass counters
-      if f_face = '1' then cnt(10) <= cnt(10) + 1; end if;
-      if f_cull = '1' then cnt(11) <= cnt(11) + 1; end if;
-      if f_outside = '1' then cnt(12) <= cnt(12) + 1; end if;
-      if f_clip = '1' then cnt(13) <= cnt(13) + 1; end if;
+      if f_face = '1' then inc(10) <= "001"; end if;
+      if f_cull = '1' then inc(11) <= "001"; end if;
+      if f_outside = '1' then inc(12) <= "001"; end if;
+      if f_clip = '1' then inc(13) <= "001"; end if;
       if G_CLIPLIST and fobj.clip = '1' and f_clip = '1' then
         clip_units <= clip_units + 1;
-        cnt(1) <= clip_units + 1;
       end if;
-      if f_oovf = '1' then cnt(14) <= cnt(14) + 1; end if;
-      if f_idx_bad = '1' then cnt(16) <= cnt(16) + 1; end if;
+      if f_oovf = '1' then inc(14) <= "001"; end if;
+      if f_idx_bad = '1' then inc(16) <= "001"; end if;
       if it_take = '1' then
         if it_lost = '1' then
-          cnt(17) <= cnt(17) + 1;
+          inc(17)  <= "001";
+          lost_any <= '1';
         elsif G_RASTER and fobj.raster = '1' then
           n_units <= n_units + 2;
         else
@@ -947,7 +1155,7 @@ begin
       case st is
         when S_IDLE =>
           if start_i = '1' then
-            cnt   <= (others => (others => '0'));
+            lost_any <= '0';
             n_units <= (others => '0');
             addr  <= job_i(31 downto 6) & "000000";
             chain <= chain_i;
@@ -1022,25 +1230,26 @@ begin
           st <= S_DCHK;
 
         when S_DCHK =>
-          cnt(18) <= cnt(18) + 1;
+          inc(18) <= "001";
+          rd_addr(0)  <= addr + 256;        -- the request of EXT (only rd_req waits for the checks)
+          rd_beats(0) <= to_unsigned(32, 32);
           if axi_err(0) = '1' then
             -- a read error: the descriptor data is not used, the job ends (S_DESC with the address 0)
-            cnt(15) <= cnt(15) + 1;
+            inc(15) <= "001";
             addr    <= (others => '0');
             st      <= S_DESC;
           elsif e_r /= "00000" or (obj.ext = '1' and (not G_LIGHT_SPEC or
                                                      (obj.flags(C_XF_LIGHT_V) = '0' and not (G_FOG and obj.fog = '1'))))
             or (obj.ext2 = '1' and (not G_LIGHT_FULL or obj.ext = '0' or obj.flags(C_XF_LIGHT_F) = '1')) then
-            cnt(15) <= cnt(15) + 1;
+            inc(15) <= "001";
             addr    <= obj.nxt;
             st      <= S_DESC;
           elsif G_COPY and obj.copy = '1' then
             st <= S_CSTART;
           elsif G_LIGHT_SPEC and obj.ext = '1' then
-            rd_addr(0) <= addr + 256;
-            rd_beats(0) <= to_unsigned(32, 32);
             rd_req(0) <= '1';
             wsel <= (0 => '1', others => '0');
+            rsv_p <= (others => '0');
             st <= S_EXT_READ;
           else
             st <= S_V;
@@ -1049,8 +1258,15 @@ begin
         when S_EXT_READ =>
           if rf_v = '1' then
             o := obj;
+            rsv_p <= (others => '0');
             for j in 0 to 31 loop
               if wsel(j) = '1' then
+                for h in 0 to 1 loop
+                  ot := obj;
+                  ot.rsv := '0';
+                  ot := f_xf_spec_word(ot, 2*j+h, rf_q(32*h+31 downto 32*h));
+                  if ot.rsv = '1' then rsv_p(4*h + j/8) <= '1'; end if;
+                end loop;
                 o := f_xf_spec_word(o, 2*j, rf_q(31 downto 0));
                 o := f_xf_spec_word(o, 2*j+1, rf_q(63 downto 32));
                 if j >= 4 and j <= 15 then
@@ -1062,19 +1278,20 @@ begin
                 end if;
               end if;
             end loop;
+            o.rsv := obj.rsv or (or rsv_p);
             obj <= o;
             wsel <= '0' & wsel(0 to 30);
             if wsel(31) = '1' then st <= S_EXT_CHECK; end if;
           end if;
 
         when S_EXT_CHECK =>
-          if obj.rsv = '1' then
-            cnt(15) <= cnt(15) + 1;
+          rd_addr(0)  <= addr + 512;        -- the request of EXT2 (only rd_req waits for the checks)
+          rd_beats(0) <= to_unsigned(64, 32);
+          if obj.rsv = '1' or rsv_p /= x"00" then
+            inc(15) <= "001";
             addr <= obj.nxt;
             st <= S_DESC;
           elsif G_LIGHT_FULL and obj.ext2 = '1' then
-            rd_addr(0) <= addr + 512;
-            rd_beats(0) <= to_unsigned(64, 32);
             rd_req(0) <= '1';
             ext2_c   <= (others => '0');
             st       <= S_EXT2_READ;
@@ -1095,28 +1312,30 @@ begin
               any_v := '1';
             end if;
             ext2_any <= any_v;
+            rsv_p <= (others => '0');
+            obj.rsv <= obj.rsv or (or rsv_p);
             case to_integer(ext2_c(2 downto 0)) is
               when 1 =>                    -- w2, w3
-                if rf_q(63) = '1' then obj.rsv <= '1'; end if;
+                if rf_q(63) = '1' then rsv_p(0) <= '1'; end if;
               when 2 =>                    -- w4, w5
-                if rf_q(31) = '1' or rf_q(63) = '1' then obj.rsv <= '1'; end if;
+                if rf_q(31) = '1' or rf_q(63) = '1' then rsv_p(0) <= '1'; end if;
               when 3 =>                    -- w6, w7
-                if rf_q(63) = '1' then obj.rsv <= '1'; end if;
+                if rf_q(63) = '1' then rsv_p(0) <= '1'; end if;
                 if rf_q /= (63 downto 0 => '0') then ext2_s <= '1'; end if;
               when 4 =>                    -- w8, w9
                 obj.full_mask(kx) <= rf_q(32);
                 obj.spot_mask(kx) <= rf_q(33);
                 if unsigned(rf_q(31 downto 0)) > 128*65536 or rf_q(63 downto 34) /= (63 downto 34 => '0')
                   or (rf_q(33) = '0' and (ext2_s = '1' or rf_q(31 downto 0) /= x"00000000")) then
-                  obj.rsv <= '1';
+                  rsv_p(0) <= '1';
                 end if;
               when 5 =>                    -- w10, w11
-                if rf_q(63 downto 48) /= x"0000" then obj.rsv <= '1'; end if;
+                if rf_q(63 downto 48) /= x"0000" then rsv_p(0) <= '1'; end if;
               when 6 =>                    -- w12, w13
-                if rf_q /= (63 downto 0 => '0') then obj.rsv <= '1'; end if;
+                if rf_q /= (63 downto 0 => '0') then rsv_p(0) <= '1'; end if;
               when 7 =>                    -- w14, w15
-                if rf_q /= (63 downto 0 => '0') then obj.rsv <= '1'; end if;
-                if any_v = '1' and (obj.full_mask(kx) = '0' or kx >= to_integer(obj.nl)) then obj.rsv <= '1'; end if;
+                if rf_q /= (63 downto 0 => '0') then rsv_p(0) <= '1'; end if;
+                if any_v = '1' and (obj.full_mask(kx) = '0' or kx >= to_integer(obj.nl)) then rsv_p(0) <= '1'; end if;
               when others => null;
             end case;
             ext2_we <= '1';
@@ -1130,8 +1349,8 @@ begin
           end if;
 
         when S_EXT2_CHECK =>
-          if obj.rsv = '1' then
-            cnt(15) <= cnt(15) + 1;
+          if obj.rsv = '1' or rsv_p /= x"00" then
+            inc(15) <= "001";
             addr <= obj.nxt;
             st <= S_DESC;
           else
@@ -1144,18 +1363,18 @@ begin
           rout    <= (others => '0');
           rec_b   <= 0;
           back_ph <= '0';
+          rd_addr(0) <= obj.vaddr;
+          if obj.rtype = "00" then
+            rd_beats(0) <= shift_left(obj.nrec, 2);
+          else
+            rd_beats(0) <= shift_left(obj.nrec, 1);
+          end if;
           if v_wait = '1' then
             null;
           elsif obj.nrec = 0 then
             st <= S_F;
           else
             rd_req(0)  <= '1';
-            rd_addr(0) <= obj.vaddr;
-            if obj.rtype = "00" then
-              rd_beats(0) <= shift_left(obj.nrec, 2);
-            else
-              rd_beats(0) <= shift_left(obj.nrec, 1);
-            end if;
             st <= S_VRUN;
           end if;
 
@@ -1242,7 +1461,7 @@ begin
           end if;
 
         when S_END =>
-          if end_r = '0' or wf_level < C_WFIFO then
+          if end_r = '0' or ((G_WMERGE and room_f = '1') or (not G_WMERGE and wf_level < C_WFIFO)) then
             st <= S_DRAIN;
           end if;
 
@@ -1256,7 +1475,7 @@ begin
           done    <= '1';
           if G_CLIPLIST and clip_hold = '1' and clip_units /= 0 then
             clip_held <= '1';
-          elsif axi_err = x"00" and (not G_CLIPLIST or cnt(17) = 0) then
+          elsif axi_err = x"00" and (not G_CLIPLIST or lost_any = '0') then
             chain_p <= chain;
           end if;
           busy_r  <= '0';
@@ -1297,60 +1516,45 @@ begin
   req_o     <= req;
   axi_err_o <= axi_err;
 
-  cnt_o(31 downto 0) <= std_logic_vector(n_units);
-  cnt_g : for k in 1 to 20 generate
-    cnt_o(32*k+31 downto 32*k) <= std_logic_vector(cnt(k));
+  -- the counters (n_units and clip_units are also addresses, thus they stay registers)
+  cnt_clr <= '1' when rst_i = '1' or (st = S_IDLE and start_i = '1') else '0';
+  cnt_g : for k in 2 to 24 generate
+    cnt_inc(3*(k+5)+2 downto 3*(k+5)) <= std_logic_vector(inc(k));
   end generate cnt_g;
+  bank : entity work.sgpu_cnt_bank
+    generic map (G_FIRST => 7, G_LAST => 25 + 4 * boolean'pos(G_PROFILE))
+    port map (clk_i => clk_i, clr_i => cnt_clr, inc_i => cnt_inc, rd_i => cnt_rd_i, a_i => cnt_a_i, q_o => cnt_q);
+  cnt_p : process(clk_i)
+  begin
+    if rising_edge(clk_i) then
+      cnt_sel(0) <= '1' when cnt_a_i = 5 else '0';
+      cnt_sel(1) <= '1' when cnt_a_i = 6 else '0';
+    end if;
+  end process cnt_p;
+  cnt_o <= std_logic_vector(n_units) when cnt_sel(0) = '1' else
+           std_logic_vector(clip_units) when cnt_sel(1) = '1' else cnt_q;
 
   profile_g : if G_PROFILE generate
-    signal inwait, calc, outwait, overlap : unsigned(31 downto 0) := (others => '0');
-    signal inwait_en, calc_en, outwait_en, overlap_en : std_logic := '0';
-    signal clear_profile : std_logic := '0';
-  begin
     profile_p : process(clk_i)
     begin
       if rising_edge(clk_i) then
-        inwait_en <= '0';
-        calc_en <= '0';
-        outwait_en <= '0';
-        overlap_en <= '0';
-        clear_profile <= '0';
-        if st = S_IDLE and start_i = '1' then
-          clear_profile <= '1';
-        end if;
+        inc(21 to 24) <= (others => "000");
         if st = S_VRUN then
           if v_in_ready = '1' and rec_full = '0' and rin < obj.nrec and rf_v = '0'
              and (not G_VPIPE or v_busy = '0') then
-            inwait_en <= '1';
+            inc(21) <= "001";                -- wait for the input
           elsif v_busy = '1' and v_out_valid = '0' then
-            calc_en <= '1';
-            overlap_en <= m_rvalid_i or (m_wvalid_o and m_wready_i);
-          elsif v_out_valid = '1' and wf_level >= C_WFIFO - 1 then
-            outwait_en <= '1';
+            inc(22) <= "001";                -- work
+            inc(24)(0) <= m_rvalid_i or (m_wvalid_o and m_wready_i);   -- and a bus transfer
+          elsif v_out_valid = '1' and room_v = '0' then
+            inc(23) <= "001";                -- wait for the output
           end if;
         end if;
-        if inwait_en = '1' then inwait <= inwait + 1; end if;
-        if calc_en = '1' then calc <= calc + 1; end if;
-        if outwait_en = '1' then outwait <= outwait + 1; end if;
-        if overlap_en = '1' then overlap <= overlap + 1; end if;
-        if rst_i = '1' or clear_profile = '1' then
-          inwait <= (others => '0');
-          calc <= (others => '0');
-          outwait <= (others => '0');
-          overlap <= (others => '0');
-        end if;
         if rst_i = '1' then
-          inwait_en <= '0';
-          calc_en <= '0';
-          outwait_en <= '0';
-          overlap_en <= '0';
+          inc(21 to 24) <= (others => "000");
         end if;
       end if;
     end process profile_p;
-    v_profile_o <= std_logic_vector(overlap) & std_logic_vector(outwait)
-                   & std_logic_vector(calc) & std_logic_vector(inwait);
-  else generate
-    v_profile_o <= (others => '0');
   end generate profile_g;
 
 end architecture rtl;

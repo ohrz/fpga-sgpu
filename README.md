@@ -35,12 +35,25 @@ OpenGL ES 1.1 program ([source](firmware/common/sgpu/sw/gltests)), and the same 
 
 | Board | FPGA | Status |
 |---|---|---|
-| Digilent Zybo Z7-20 | XC7Z020-1 | 1080p60, core 150 MHz: 42,442 LUT, 139 BRAM36, 209 DSP. **The timing is not met** (worst slack −0.219 ns): tested on one board |
-| AMD ZCU106 | XCZU7EV-2 | 1080p60, core 333 MHz: 38,409 LUT, 119.5 BRAM36, 4 URAM, 208 DSP. The timing is met. Tested on one board |
-| AMD KR260 | XCK26-2LV | 1080p60 on the DisplayPort, core 275 MHz: 37,208 LUT, 119.5 BRAM36, 4 URAM, 208 DSP. The timing is met. Tested on one board |
-| RK7100 | XC7Z100-2 | 1080p60, core 240 MHz: 37,471 LUT, 134 BRAM36, 208 DSP. The timing is met. Tested on one board |
+| Digilent Zybo Z7-20 | XC7Z020-1 | 1080p60, core 150 MHz: 41,284 LUT, 139 BRAM36, 209 DSP. **The timing is not met** (worst slack −0.130 ns): tested on one board |
+| AMD ZCU106 | XCZU7EV-2 | 1080p60, core 333 MHz: 36,760 LUT, 119.5 BRAM36, 4 URAM, 208 DSP. The timing is met. Release v0.1 is tested on one board, the bitstream of v0.2 is not |
+| AMD KR260 | XCK26-2LV | 1080p60 on the DisplayPort, core 275 MHz: 35,582 LUT, 119.5 BRAM36, 4 URAM, 208 DSP. The timing is met. Release v0.1 is tested on one board, the bitstream of v0.2 is not |
+| RK7100 | XC7Z100-2 | 1080p60, core 240 MHz: 35,661 LUT, 134 BRAM36, 208 DSP. The timing is met. Release v0.1 is tested on one board, the bitstream of v0.2 is not |
 
 [PORTING.md](doc/PORTING.md) tells how to add a board.
+
+## Performance
+
+Measured on the Zybo Z7-20 at 1080p60, core clock 150 MHz. More values: [PERFORMANCE.md](doc/PERFORMANCE.md).
+
+| | Value |
+|---|---:|
+| Fill rate, opaque or blended | 1,120 Mpixel/s, 9 full screen layers at 60 fps (theoretical 1,200 Mpixel/s) |
+| Fill rate with depth test and depth write | 995 Mpixel/s, 8 full screen layers at 60 fps |
+| Visible triangles at 60 fps | 200,000 in each frame with one color, 180,000 Gouraud: 12.0 and 10.8 million/s |
+| Transform and light, 1 directional light | 18.8 million triangles/s, 10.3 million vertices/s |
+| Transform and light, 8 positional lights with specular | 7.1 million triangles/s, 3.9 million vertices/s |
+| Scene with 8 lights | 116,132 triangles at 60 fps |
 
 ## Try it
 

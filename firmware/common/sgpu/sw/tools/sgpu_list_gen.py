@@ -16,6 +16,15 @@
 #                              last line, empty rectangles
 #                      rand:N  N random rectangles
 #                      small:N N small opaque rectangles (walker limit)
+#                      clear   each line starts with another object: the
+#                              clear of the complete line (RECT or TRAP),
+#                              nearly complete, translucent, masked, with a
+#                              blend code, logic operation, stencil or
+#                              scissor, late or none (G_FAST_CLEAR); clear2: other values
+#                      clearab a clear for each line, then more opaque
+#                              rectangles with one color than a line has
+#                              time for: an aborted line has the same
+#                              pixels as a complete line
 #                      mask    all 16 TRAP byte masks over a fixed color
 #                      logic   all 16 logic operations (G_LOGIC_OP)
 #                      scissor horizontal scissor of the switch unit
@@ -109,6 +118,74 @@ def words(entries):
                (x1 & 0x1FFF) << 16 | (x0 & 0x1FFF), argb & 0xFFFFFFFF]
     ws += [OP_END << 24, 0, 0, 0]
     return ws
+
+
+def clear_words(w, h, rnd):
+    """Lines whose first object is, or is nearly, an opaque clear of the complete line."""
+    ents = []
+
+    def add(y, x0, x1, argb, cont=None, keep=0, scissor=None):
+        order = len(ents) + 1
+        if cont is None:
+            ents.append((y, order, words([rect(x0, y, x1, y + 1, order, argb)])[:4]))
+        else:
+            us = trap(y, y + 1, order, argb, x0, x1, cont=cont, keep=keep, flags=F_S if scissor else 0)
+            if scissor:
+                us.append(switch(scissor=scissor))
+            ents.append((y, order, [v for u in us for v in u]))
+
+    def opaque():
+        return 0xFF000000 | rnd.getrandbits(24)
+
+    for y in range(h):
+        kind = y if y < 16 else rnd.randrange(16)
+        a = rnd.randrange(1, 255)
+        if kind in (0, 1, 2):           # a clear; 1: two clears; 2: nothing after it
+            add(y, 0, w, opaque())
+            if kind == 1:
+                add(y, 0, w, opaque())
+        elif kind == 3:
+            add(y, 0, w - 1 - rnd.randrange(8), opaque())
+        elif kind == 4:
+            add(y, 1 + rnd.randrange(8), w, opaque())
+        elif kind == 5:
+            add(y, 0, w, pm(a, 255, 99, 200))
+        elif kind == 6:                 # not the first object
+            add(y, 5, 9, opaque())
+            add(y, 0, w, opaque())
+        elif kind == 7:                 # a TRAP is a clear too
+            add(y, 0, w, opaque(), cont=0)
+        elif kind == 8:                 # protected bytes: no clear
+            add(y, 0, w, opaque(), cont=0, keep=1 + rnd.randrange(15))
+        elif kind == 9:                 # blend code (ONE, ZERO): no clear in the fill unit
+            add(y, 0, w, opaque(), cont=(1 + 8 * 1 + 0) << 5)
+        elif kind == 10:                # over the edges of the line
+            add(y, 0, w + 40, opaque())
+        elif kind == 11:                # logic operation
+            add(y, 0, w, opaque(), cont=16 | rnd.randrange(16))
+        elif kind == 12:                # stencil: the test passes nowhere (stencil 0) or everywhere
+            add(y, 0, w, opaque(), cont=stencil(rnd.choice((2, 3))))
+        elif kind == 13:                # the scissor makes the span short, or not
+            add(y, 0, w, opaque(), cont=0, scissor=rnd.choice(((0, w - 3), (2, w))))
+        elif kind == 14:
+            add(y, 0, w, opaque(), cont=0, scissor=(0, w))
+        if kind == 2:
+            continue
+        for _ in range(rnd.randrange(1, 5)):
+            x0 = rnd.randrange(w - 1)
+            x1 = min(w, x0 + 1 + rnd.randrange(24))
+            add(y, x0, x1, opaque() if rnd.randrange(3) == 0 else pm(rnd.randrange(0, 255), rnd.randrange(256), 40, 250))
+    return [v for _, _, e in ents for v in e] + [OP_END << 24, 0, 0, 0]
+
+
+def clearab_words(w, h, rnd):
+    ws = []
+    for y in range(h):
+        ents = [rect(0, y, w, y + 1, 1, 0xFF000000 | rnd.getrandbits(24))]
+        if y == 0:
+            ents += [rect(3, 0, w - 5, h, 2 + k, 0xFF20C060) for k in range(100)]
+        ws += words(ents)[:-4]
+    return ws + [OP_END << 24, 0, 0, 0]
 
 
 def mask_words(w, h):
@@ -614,6 +691,8 @@ def main(argv):
     rnd = random.Random(seed)
     if name == "mask":
         entries = None
+    elif name in ("clear", "clear2", "clearab"):
+        entries = name
     elif name in ("logic", "scissor", "stencil", "blend", "glyph", "glyph4", "stencil8", "stencil8f", "pattern",
                   "rastri"):
         entries = name
@@ -631,7 +710,9 @@ def main(argv):
                "blend": blend_words, "glyph": glyph_words, "stencil8": stencil8_words,
                "glyph4": lambda w, h: glyph_words(w, h, True),
                "stencil8f": stencil8f_words, "stencil_n": stencil_words, "pattern": pattern_words,
-               "rastri": rastri_words}
+               "rastri": rastri_words, "clear": lambda w, h: clear_words(w, h, rnd),
+               "clear2": lambda w, h: clear_words(w, h, random.Random(rnd.random())),
+               "clearab": lambda w, h: clearab_words(w, h, rnd)}
     global STAB
     if entries in ("stencil8", "stencil8f", "stencil_n"):
         STAB = []

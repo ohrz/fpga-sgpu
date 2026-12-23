@@ -33,12 +33,13 @@ package sgpu_pattern_pkg is
     dir  : unsigned(1 downto 0);
     k    : natural range 0 to 7;
     w    : unsigned(4 downto 0);
+    ws, wd : unsigned(4 downto 0);  -- w for the compares of u + v and u - v, 0 (no hit) if they are off
     m    : unsigned(7 downto 0);    -- 2**k - 1
     thr  : unsigned(15 downto 0);   -- 17 * 2**k: u >> k > 16 for u >= thr (u >= 0)
     ramp : std_logic;               -- mode bit 3 of the gradient
     inv  : std_logic;
     -- the terms of the hit (an OR of the enabled compares; and: dots)
-    en_cu, en_cv, en_cs, en_cd, en_and, en_chk, en_bw, en_bg, cov : std_logic;
+    en_cu, en_cv, en_and, en_chk, en_bw, en_bg, cov : std_logic;
     inv_h : std_logic;              -- inverts the hit (not with cov; 1 for type 0: covered)
   end record pat_cfg_t;
   function f_pat_cfg(mode : unsigned(15 downto 0)) return pat_cfg_t;
@@ -48,8 +49,8 @@ package sgpu_pattern_pkg is
   type pat_terms_t is record
     e1 : std_logic;                  -- hits of u, v (no adder): stripes u/v, grid, dots
     h2 : std_logic;                  -- hits of checker, Bayer, dithered gradient
-    h1 : std_logic;                  -- e1 or the hits of u + v and u - v (latest)
-    tg : unsigned(3 downto 0);       -- gradient coverage (inverted with inv)
+    ls, ld : std_logic;              -- hits of u + v and u - v (latest: only the compare, no enable)
+    tg : unsigned(3 downto 0);       -- gradient coverage (inverted with inv), 0 for the other types
   end record pat_terms_t;
   function f_pattern_terms(u, v : unsigned(15 downto 0); c : pat_cfg_t) return pat_terms_t;
   function f_pattern_join(p : pat_terms_t; c : pat_cfg_t) return unsigned;
@@ -120,6 +121,7 @@ package body sgpu_pattern_pkg is
 
   function f_pat_cfg(mode : unsigned(15 downto 0)) return pat_cfg_t is
     variable c : pat_cfg_t;
+    variable en_cs, en_cd : boolean;
   begin
     c.typ  := mode(2 downto 0);
     c.dir  := mode(4 downto 3);
@@ -129,7 +131,7 @@ package body sgpu_pattern_pkg is
     c.thr  := shift_left(to_unsigned(17, 16), c.k);
     c.ramp := mode(3);
     c.inv  := mode(13);
-    c.en_cu := '0'; c.en_cv := '0'; c.en_cs := '0'; c.en_cd := '0'; c.en_and := '0';
+    c.en_cu := '0'; c.en_cv := '0'; en_cs := false; en_cd := false; c.en_and := '0';
     c.en_chk := '0'; c.en_bw := '0'; c.en_bg := '0'; c.cov := '0';
     case to_integer(c.typ) is
       when 1 => c.en_chk := '1';
@@ -137,15 +139,15 @@ package body sgpu_pattern_pkg is
         case to_integer(c.dir) is
           when 0 => c.en_cu := '1';
           when 1 => c.en_cv := '1';
-          when 2 => c.en_cs := '1';
-          when others => c.en_cd := '1';
+          when 2 => en_cs := true;
+          when others => en_cd := true;
         end case;
       when 3 => c.en_cu := '1'; c.en_cv := '1';
       when 4 =>
         case to_integer(c.dir) is
-          when 0 => c.en_cs := '1';
-          when 1 => c.en_cd := '1';
-          when others => c.en_cs := '1'; c.en_cd := '1';
+          when 0 => en_cs := true;
+          when 1 => en_cd := true;
+          when others => en_cs := true; en_cd := true;
         end case;
       when 5 => c.en_and := '1';
       when 6 => c.en_bw := '1';
@@ -153,6 +155,10 @@ package body sgpu_pattern_pkg is
         if c.ramp = '0' then c.en_bg := '1'; else c.cov := '1'; end if;
       when others => null;   -- type 0: no pattern, f_pattern_cfg gives 15
     end case;
+    c.ws := (others => '0');
+    c.wd := (others => '0');
+    if en_cs then c.ws := c.w; end if;
+    if en_cd then c.wd := c.w; end if;
     c.inv_h := c.inv and not c.cov;
     if c.typ = "000" then c.inv_h := '1'; end if;
     return c;
@@ -181,7 +187,7 @@ package body sgpu_pattern_pkg is
     sh := resize(shift_right(u, c.k), 5);
     -- the hit as an AND-OR of the enabled terms (no case on the mode bits),
     -- grouped by the arrival of the compares (see pat_terms_t)
-    lu := cu < c.w; lv := cv < c.w; ls := cs < c.w; ld := cd < c.w;
+    lu := cu < c.w; lv := cv < c.w; ls := cs < c.ws; ld := cd < c.wd;
     e1 := (c.en_cu = '1' and lu) or (c.en_cv = '1' and lv) or (c.en_and = '1' and lu and lv);
     h2 := c.en_chk = '1' and (u(c.k) xor v(c.k)) = '1';
     -- b < g: not neg and (big or sh > b) (sh <= 16 if not big)
@@ -195,12 +201,12 @@ package body sgpu_pattern_pkg is
       tg := sh(3 downto 0);
     end if;
     if c.inv = '1' then tg := not tg; end if;
-    r.e1 := '0'; r.h2 := '0';
+    if c.cov = '0' then tg := "0000"; end if;
+    r.e1 := '0'; r.h2 := '0'; r.ls := '0'; r.ld := '0';
     if e1 then r.e1 := '1'; end if;
     if h2 then r.h2 := '1'; end if;
-    -- the latest compares (after the adders) in one level with e1
-    r.h1 := r.e1;
-    if (c.en_cs = '1' and ls) or (c.en_cd = '1' and ld) then r.h1 := '1'; end if;
+    if ls then r.ls := '1'; end if;
+    if ld then r.ld := '1'; end if;
     r.tg := tg;
     return r;
   end function f_pattern_terms;
@@ -209,7 +215,7 @@ package body sgpu_pattern_pkg is
     variable t : unsigned(3 downto 0);
   begin
     for i in 0 to 3 loop
-      t(i) := ((p.h1 or p.h2) xor c.inv_h) or (c.cov and p.tg(i));
+      t(i) := ((p.e1 or p.ls or p.ld or p.h2) xor c.inv_h) or p.tg(i);   -- 6 inputs
     end loop;
     return t;
   end function f_pattern_join;

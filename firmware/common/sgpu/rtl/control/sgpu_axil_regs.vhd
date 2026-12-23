@@ -22,7 +22,11 @@
 --     0x008  CTRL          rw  1:0 mode (0 bypass, 1 overlay, 2 pattern),
 --                              5:4 pattern, 8 clear (write 1: all counters
 --                              of the fill side go to zero, reads 0),
---                              12 list (0 test rectangles, 1 display list)
+--                              12 list (0 test rectangles, 1 display list),
+--                              13 write-back on (G_WRITE_BACK, else it
+--                              reads 0; only with overlay and list). Each
+--                              write of CTRL sets it: a program that does
+--                              not know the bit switches the mode off
 --     0x00C  STATUS        ro  0 video: a frame came in the last
 --                              G_PRESENT_CLKS clocks, 1 commit pending
 --     0x010  VIDEO_SIZE    ro  12:0 active pixels of a line, 28:16 lines
@@ -42,6 +46,9 @@
 --                              else it reads 0), 0 (reset): no limit
 --                              16 line skip on (G_LINE_SKIP of sgpu_core,
 --                              else it reads 0), 0 after a reset
+--                              17 late skip on (G_LINE_SKIP): also skip the
+--                              rest of a line without spans that waits for
+--                              the list, 0 after a reset
 --     0x040  LIST_NEXT     rw  31:4 address of the next display list
 --     0x044  LIST_ACTIVE   ro  address of the active display list
 --     0x048  LIST_MAX      rw  23:0 maximum entries of a list (0: no limit)
@@ -174,6 +181,20 @@
 --   n-bit stencil (G_STENCIL_BITS > 1, decoded in sgpu_core): 0x290 index,
 --     0x294 bits 31:0, 0x298 bits 35:32 of a state (stores it, index + 1),
 --     write only, read 0; the fill unit takes the table at the list swap.
+--   Write-back (G_WRITE_BACK, CAPS3 bit 30, sgpu_write_back, ARCHITECTURE.md section 23; without it the
+--   addresses read 0 and writes have no effect):
+--     0x2A0  WB_BASE       rw  31:25 address of 32 MiB, picture k = 1 .. 3
+--                              is at k * 8 MiB (the first 8 MiB: not used),
+--                              9:6 vertical strips (0 or 1: none), 5:0 width
+--                              of a strip in units of 32 pixels
+--     0x2A4  WB_STAT       ro  0 the option is there, 1 direct mode, 2 the
+--                              frame buffer reader shows a picture, 3 a
+--                              picture waits for the display, 5:4 the
+--                              displayed picture, 6 busy, 7 write error,
+--                              13:8 pictures on the display (modulo 64)
+--     0x2A8  WB_LINE       rw  12:0 core clocks between two display lines,
+--                              31:16 (ro) lines that would be late in the
+--                              direct mode (CTRL.clear)
 --   Test rectangles (G_DIAGNOSTICS, sgpu_test_fill):
 --     0x100 + 16 * k, k = 0 .. G_NUM_RECT-1:
 --       +0x0 RECT_X     rw  12:0 x0, 28:16 x1 (x1 is not in the rectangle)
@@ -200,7 +221,8 @@ entity sgpu_axil_regs is
     G_DIAGNOSTICS  : boolean  := false;
     G_HUD          : boolean  := false;
     G_LATE_LIMIT   : boolean  := false;
-    G_LINE_SKIP    : boolean  := false
+    G_LINE_SKIP    : boolean  := false;
+    G_WRITE_BACK   : boolean  := false
     );
   port (
     clk_i           : in  std_logic;
@@ -230,6 +252,13 @@ entity sgpu_axil_regs is
     clear_o         : out std_logic;
     walk_limit_o    : out unsigned(15 downto 0);
     line_skip_o     : out std_logic;
+    late_skip_o     : out std_logic;
+    wb_en_o         : out std_logic;
+    wb_base_o       : out std_logic_vector(6 downto 0);
+    wb_strip_o      : out std_logic_vector(9 downto 0);
+    wb_line_o       : out unsigned(12 downto 0);
+    wb_late_i       : in  unsigned(15 downto 0) := (others => '0');
+    wb_stat_i       : in  std_logic_vector(15 downto 0) := (others => '0');
     rect_x_o        : out std_logic_vector(G_NUM_RECT*32-1 downto 0);
     rect_y_o        : out std_logic_vector(G_NUM_RECT*32-1 downto 0);
     rect_color_o    : out std_logic_vector(G_NUM_RECT*32-1 downto 0);
@@ -303,8 +332,11 @@ entity sgpu_axil_regs is
     xf_busy_i       : in  std_logic := '0';
     xf_done_i       : in  std_logic := '0';
     xf_err_i        : in  std_logic_vector(7 downto 0) := (others => '0');
-    xf_cnt_i        : in  std_logic_vector(21*32-1 downto 0) := (others => '0');
-    xf_v_profile_i  : in  std_logic_vector(127 downto 0) := (others => '0')
+    -- the counters of the unit: word j (0x214 + 4 j, 21 .. 24 the V-pass profile) with xf_cnt_a_o = 5 + j, one clock
+    -- after xf_cnt_rd_o
+    xf_cnt_rd_o     : out std_logic;
+    xf_cnt_a_o      : out unsigned(4 downto 0);
+    xf_cnt_i        : in  std_logic_vector(31 downto 0) := (others => '0')
     );
 end entity sgpu_axil_regs;
 
@@ -319,6 +351,11 @@ architecture rtl of sgpu_axil_regs is
   signal list_r    : std_logic := '0';
   signal limit_r   : unsigned(15 downto 0) := (others => '0');
   signal skip_r    : std_logic := '0';
+  signal lskip_r   : std_logic := '0';
+  signal wb_en     : std_logic := '0';
+  signal wb_base   : std_logic_vector(6 downto 0) := (others => '0');
+  signal wb_strip  : std_logic_vector(9 downto 0) := (others => '0');
+  signal wb_line   : unsigned(12 downto 0) := (others => '0');
   signal next_r    : unsigned(31 downto 0) := (others => '0');
   signal max_r     : unsigned(23 downto 0) := (others => '0');
   signal commit_r  : std_logic := '0';
@@ -338,8 +375,6 @@ architecture rtl of sgpu_axil_regs is
   signal x_clip_hold : std_logic := '0';
   -- G_XFORM: word j of the XF counters is at index (0x214 / 4 + j) mod 32 = 5 + j: the read selects with
   -- araddr(6:2), no subtraction
-  type xf_w32_arr is array (0 to 31) of std_logic_vector(31 downto 0);
-  signal xf_cnt    : xf_w32_arr;
 
   signal wr_go     : std_logic;
   signal wr_go_r   : std_logic := '0';
@@ -350,6 +385,7 @@ architecture rtl of sgpu_axil_regs is
   signal ar_word    : unsigned(9 downto 0) := (others => '0');
   signal rd_pending : std_logic := '0';
   signal rd_main, rd_xf, rd_cnt, rd_sh : std_logic_vector(31 downto 0) := (others => '0');
+  signal rd_cnt_v : std_logic := '0';                          -- rd_cnt is the value of the address
   signal rvalid_r  : std_logic := '0';
   signal rdata_r   : std_logic_vector(31 downto 0) := (others => '0');
 
@@ -440,13 +476,22 @@ begin
           end if;
           clear_r   <= wd_r(8);
           list_r    <= wd_r(12);
+          if G_WRITE_BACK then
+            wb_en <= wd_r(13);
+          end if;
         elsif (G_LATE_LIMIT or G_LINE_SKIP) and a = 16#03C# then
           if G_LATE_LIMIT then
             limit_r <= unsigned(wd_r(15 downto 0));
           end if;
           if G_LINE_SKIP then
-            skip_r <= wd_r(16);
+            skip_r  <= wd_r(16);
+            lskip_r <= wd_r(17);
           end if;
+        elsif G_WRITE_BACK and a = 16#2A8# then
+          wb_line <= unsigned(wd_r(12 downto 0));
+        elsif G_WRITE_BACK and a = 16#2A0# then
+          wb_base  <= wd_r(31 downto 25);
+          wb_strip <= wd_r(9 downto 0);
         elsif a = 16#040# then
           next_r <= unsigned(wd_r(31 downto 4)) & "0000";
         elsif a = 16#048# then
@@ -525,6 +570,9 @@ begin
         list_r    <= '0';
         limit_r   <= (others => '0');
         skip_r    <= '0';
+        lskip_r   <= '0';
+        wb_en     <= '0';
+        wb_strip  <= (others => '0');
         commit_r  <= '0';
         s_start   <= '0';
         irq_st    <= "00";
@@ -584,11 +632,12 @@ begin
       rd_pending <= ar_pending;
       rd_main    <= (others => '0');
       rd_xf      <= (others => '0');
-      rd_cnt     <= (others => '0');
+      rd_cnt     <= xf_cnt_i;   -- without a condition: a path from the counter bank with a long route
+      rd_cnt_v   <= '0';
       rd_sh      <= (others => '0');
       if rd_pending = '1' then
         rvalid_r <= '1';
-        rdata_r  <= rd_main or rd_xf or rd_cnt or rd_sh;
+        rdata_r  <= rd_main or rd_xf or (rd_cnt and rd_cnt_v) or rd_sh;
       end if;
       if ar_pending = '1' then
         ar_pending <= '0';
@@ -598,7 +647,7 @@ begin
           when 16#000# => d := C_SGPU_ID;
           when 16#004# => d := C_SGPU_VERSION;
           when 16#280# => if G_HUD then d(0) := hud_busy_i; end if;
-          when 16#008# => d(1 downto 0) := mode_r; d(5 downto 4) := pattern_r; d(12) := list_r;
+          when 16#008# => d(1 downto 0) := mode_r; d(5 downto 4) := pattern_r; d(12) := list_r; d(13) := wb_en;
           when 16#00C# => d(0) := present; d(1) := pending_i;
           when 16#010# => d(G_X_BITS-1 downto 0) := std_logic_vector(h_active_i);
                           d(16+G_X_BITS-1 downto 16) := std_logic_vector(v_active_i);
@@ -612,7 +661,7 @@ begin
           when 16#030# => d := u32(fill_max_i);
           when 16#034# => d := u32(fill_opaque_i);
           when 16#038# => d := u32(fill_blend_i);
-          when 16#03C# => d(15 downto 0) := std_logic_vector(limit_r); d(16) := skip_r;
+          when 16#03C# => d(15 downto 0) := std_logic_vector(limit_r); d(16) := skip_r; d(17) := lskip_r;
           when 16#044# => d := std_logic_vector(list_active_i);
           when 16#04C# => d(0) := pending_i;
           when 16#050# => d(1 downto 0) := irq_st; if G_XFORM then d(2) := x_ist; end if;
@@ -636,6 +685,9 @@ begin
           when 16#0A8# => if G_SORT then d := u32(sort_drop_i); end if;
           when 16#0AC# => if G_SORT then d := u32(sort_clks_i); end if;
           when 16#0B8# => d := caps3_i;
+          when 16#2A0# => if G_WRITE_BACK then d(31 downto 25) := wb_base; d(9 downto 0) := wb_strip; end if;
+          when 16#2A8# => if G_WRITE_BACK then d(12 downto 0) := std_logic_vector(wb_line); d(31 downto 16) := std_logic_vector(wb_late_i); end if;
+          when 16#2A4# => if G_WRITE_BACK then d(15 downto 0) := wb_stat_i; end if;
           when others =>
             -- G_INDEX: IDX_* (without G_INDEX there is no decoder for them)
             if G_INDEX and a = 16#0F0# then
@@ -670,7 +722,7 @@ begin
             d(2) := xf_clip_held_i and xf_clip_enable_i;
             d(15 downto 8) := xf_err_i;
           elsif a >= 16#214# and a < 16#278# then
-            rd_cnt <= xf_cnt(to_integer(ar_word(4 downto 0)));
+            rd_cnt_v <= '1';
           end if;
         end if;
         rd_xf <= d;
@@ -687,17 +739,8 @@ begin
     end if;
   end process read;
 
-  xf_cnt_g : if G_XFORM generate
-    cnt_g : for j in 0 to 31 generate
-      c_g : if j >= 5 and j <= 25 generate
-        xf_cnt(j) <= xf_cnt_i(32*(j-5)+31 downto 32*(j-5));
-      elsif j >= 26 and j <= 29 generate
-        xf_cnt(j) <= xf_v_profile_i(32*(j-26)+31 downto 32*(j-26));
-      else generate
-        xf_cnt(j) <= (others => '0');
-      end generate c_g;
-    end generate cnt_g;
-  end generate xf_cnt_g;
+  xf_cnt_rd_o <= s_axi_arvalid and s_axi_arready;
+  xf_cnt_a_o  <= unsigned(s_axi_araddr(6 downto 2));
 
   pres : process(clk_i)
   begin
@@ -720,6 +763,11 @@ begin
   clear_o      <= clear_r;
   walk_limit_o <= limit_r;
   line_skip_o  <= skip_r;
+  late_skip_o  <= lskip_r;
+  wb_en_o      <= wb_en;
+  wb_base_o    <= wb_base;
+  wb_strip_o   <= wb_strip;
+  wb_line_o    <= wb_line;
   rect_x_o     <= rx;
   rect_y_o     <= ry;
   rect_color_o <= rc;

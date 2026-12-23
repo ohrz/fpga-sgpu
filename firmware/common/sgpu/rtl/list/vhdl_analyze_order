@@ -13,6 +13,7 @@ sgpu_list_sort.vhd
 ../xform/sgpu_xf_spec_pow.vhd
 ../xform/sgpu_xf_kram.vhd
 ../xform/sgpu_xf_norm_fast.vhd
+../xform/sgpu_xf_recip.vhd
 ../xform/sgpu_xf_light_full.vhd
 ../xform/sgpu_xf_light.vhd
 ../xform/sgpu_xf_vpass.vhd

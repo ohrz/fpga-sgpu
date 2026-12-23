@@ -70,7 +70,8 @@ entity sgpu_pixel_engine is
     G_V_SYNC   : positive := 5;
     G_V_BP     : positive := 20;
     G_DIAGNOSTICS : boolean := false;
-    G_FOUR_LINES  : boolean := false
+    G_FOUR_LINES  : boolean := false;
+    G_WRITE_BACK  : boolean := false     -- see sgpu_write_back.vhd (needs G_FOUR_LINES, G_PPC = 1)
     );
   port (
     clk_i        : in  std_logic;
@@ -109,7 +110,21 @@ entity sgpu_pixel_engine is
     frame_cnt_o  : out unsigned(31 downto 0);
     line_miss_o  : out unsigned(31 downto 0);
     crc_in_o     : out std_logic_vector(31 downto 0);
-    crc_out_o    : out std_logic_vector(31 downto 0)
+    crc_out_o    : out std_logic_vector(31 downto 0);
+    -- write-back (G_WRITE_BACK). wb_en_i, wb_pend_i, wb_ack_i and wb_scan_i are levels of the core clock
+    wb_en_i      : in  std_logic := '0';  -- write-back requested
+    wb_pend_i    : in  std_logic := '0';  -- a new list waits for the frame start
+    wb_ack_i     : in  std_logic := '0';  -- equal to wb_eof_o: the writer is free
+    wb_scan_i    : in  std_logic := '0';  -- the frame buffer reader has the last written picture
+    ev_ready_i   : in  std_logic := '1';  -- the crossing of ev_o is free
+    wb_strip_i   : in  std_logic_vector(9 downto 0) := (others => '0');  -- (core clock) strips of the next picture:
+                                          -- 9:6 number (0, 1: none), 5:0 width in units of 32 pixels
+    wb_strip_o   : out std_logic_vector(9 downto 0);   -- of this picture, stable from its start to wb_ack_i (0: none)
+    lb_pair_o    : out std_logic;         -- read the pixels x and x+1
+    wb_we_o      : out std_logic;         -- a pair is at the output of the line buffer
+    wb_room_i    : in  std_logic := '1';
+    wb_eof_o     : out std_logic;         -- changes at the end of a picture
+    wb_dir_o     : out std_logic          -- direct mode, a picture that waits for the display is too old
     );
 end entity sgpu_pixel_engine;
 
@@ -155,6 +170,57 @@ architecture rtl of sgpu_pixel_engine is
   signal ev_bank_r   : std_logic := '0';
   signal ev_bank_hi_r : std_logic := '0';
   signal crc_in, crc_out : std_logic_vector(31 downto 0);
+
+  -- write-back (constants of the direct mode without G_WRITE_BACK)
+  --   W_DIRECT  the lines go to the video output
+  --   W_TEE     as W_DIRECT, the frame also goes to the memory: the picture for the change
+  --   W_SHOW    as W_DIRECT, until the frame buffer reader has this picture
+  --   W_DRAIN   one frame without overlay and line events: the line buffer becomes empty
+  --   W_RUN     write-back: the reader below requests and reads the lines at its own rate
+  --   W_BACK    the line events of W_DIRECT start with the next line 0
+  type wb_state_t is (W_DIRECT, W_TEE, W_SHOW, W_DRAIN, W_RUN, W_BACK);
+  signal wst         : wb_state_t := W_DIRECT;
+  signal show_en     : std_logic := '1';   -- register of show_ok
+  signal show_ok     : std_logic;          -- the overlay of this frame is on
+  signal events_on   : std_logic;          -- line events of the video position
+  signal en_p, pend_p, ack_p, scan_p : std_logic;
+  signal rd_hit, act_d : std_logic := '0';  -- W_RUN: the line rd_y is in its bank (one clock later), rd_act before
+  signal tag_hit     : std_logic;
+  signal rd_en, rd_act, rd_frame : std_logic := '0';
+  signal rd_x, rd_y  : unsigned(G_X_BITS-1 downto 0) := (others => '0');
+  signal v_last, x_last : unsigned(G_X_BITS-1 downto 0) := (others => '0');
+  -- strips: bits G_X_BITS-1 .. G_X_BITS-2 of the line numbers (rd_y, ev_line_r, tag) are the code of the strip: 0 no
+  -- strips, 1 the first strip, then 2 and 3 in turn (at most two strips are in the line buffer and in the queues)
+  signal strip_m, strip_s, strip_r : std_logic_vector(9 downto 0) := (others => '0');
+  signal ev_left, rd_left : unsigned(3 downto 0) := (others => '0');   -- strips of the picture that are left
+  function f_strips(v : std_logic_vector(9 downto 0)) return std_logic is
+  begin
+    return v(9) or v(8) or v(7);        -- 2 or more
+  end function f_strips;
+  function f_next(c : unsigned(1 downto 0)) return unsigned is
+  begin
+    if c(1) = '1' then
+      return '1' & not c(0);
+    end if;
+    return "10";
+  end function f_next;
+  signal x_end, x_nxt : unsigned(G_X_BITS-1 downto 0) := (others => '0');  -- last pair of the strip, first pixel of the next one
+  signal x_beg       : unsigned(G_X_BITS-1 downto 0) := (others => '0');
+  attribute ASYNC_REG : string;
+  attribute ASYNC_REG of strip_m, strip_s : signal is "TRUE";
+  signal credit      : unsigned(1 downto 0) := (others => '0');   -- banks for new line requests
+  signal ev_first, first : std_logic := '0';
+  signal nxt_r       : unsigned(G_X_BITS-1 downto 0) := (others => '0');  -- line of the next request, and = 0
+  signal nxt0_r      : std_logic := '0';
+  signal clr_v       : std_logic := '0';
+  signal clr_bank    : unsigned(1 downto 0) := (others => '0');
+  signal rd_yl, rd_yf, ev_yl, ev_yf, rd_last : std_logic := '0';   -- last line of the strip, of the picture; last pair of the line
+  signal x_pre       : unsigned(G_X_BITS-1 downto 0) := (others => '0');
+  signal stuck       : unsigned(1 downto 0) := (others => '0');
+  signal eof_t       : std_logic := '0';
+  signal clean       : std_logic := '0';   -- W_DIRECT: the writer is at the start of a picture
+  signal eof_d       : std_logic_vector(2 downto 0) := (others => '0');
+  signal we_1, we_2  : std_logic := '0';
 
 begin
 
@@ -222,18 +288,21 @@ begin
       v_active_o   => v_active,
       frame_clks_o => frame_clks);
 
-  lb_en_o   <= de2;
+  lb_en_o   <= rd_en when wst = W_RUN else de2 when wst /= W_BACK else '0';
   lb_bank_o <= bank(0);
   lb_bank_hi_o <= bank(1);
-  lb_x_o    <= x2;
+  lb_x_o    <= rd_x when wst = W_RUN else x2;
+  lb_pair_o <= '1' when wst = W_RUN else '0';
 
   ovl_mode <= '1' when mode_i = C_MODE_OVERLAY or (G_DIAGNOSTICS and mode_i = C_MODE_PATTERN) else '0';
-  show2    <= ovl_mode when sol2 = '1' and tag(to_integer(bank)) = y2 else
+  tag_hit  <= '1' when tag(to_integer(bank)) = y2 else '0';
+  show2    <= ovl_mode and show_ok when sol2 = '1' and tag_hit = '1' else
               '0' when sol2 = '1' else
               show_line;
 
   ctl : process(clk_i)
     variable nxt : unsigned(G_X_BITS downto 0);
+    variable evt, got : boolean;
   begin
     if rising_edge(clk_i) then
       ev_r <= '0';
@@ -242,7 +311,7 @@ begin
       end if;
       if sol2 = '1' then
         show_line <= show2;
-        if ovl_mode = '1' and show2 = '0' and armed = 3 then
+        if ovl_mode = '1' and show2 = '0' and armed = 3 and show_ok = '1' then
           miss_cnt <= miss_cnt + 1;
         end if;
       end if;
@@ -256,21 +325,207 @@ begin
       if src_pat2 /= src_pat1 then
         armed <= (others => '0');
       end if;
+      nxt := resize(y2, G_X_BITS+1) + 2 + 2*boolean'pos(G_FOUR_LINES);
+      if v_active /= 0 and nxt >= v_active then
+        nxt := nxt - v_active;
+      end if;
+      nxt_r  <= nxt(G_X_BITS-1 downto 0);
+      nxt0_r <= '1' when nxt = 0 else '0';
+      -- G_WRITE_BACK: a bank becomes empty one clock after the last read of its line
+      clr_v    <= '0';
+      clr_bank <= bank;
+      if clr_v = '1' then
+        tag(to_integer(clr_bank)) <= (others => '1');
+      end if;
       if eol2 = '1' then
-        nxt := resize(y2, G_X_BITS+1) + 2 + 2*boolean'pos(G_FOUR_LINES);
-        if v_active /= 0 and nxt >= v_active then
-          nxt := nxt - v_active;
+        if G_WRITE_BACK then
+          if wst /= W_RUN then
+            ev_line_r <= nxt_r;         -- (y2 is stable from the start of the line)
+          end if;
+        else
+          ev_line_r <= nxt(G_X_BITS-1 downto 0);
         end if;
-        ev_r      <= '1';
-        ev_line_r <= nxt(G_X_BITS-1 downto 0);
-        ev_bank_r <= bank(0);
-        ev_bank_hi_r <= bank(1);
-        if G_FOUR_LINES then
+        if events_on = '1' or (wst = W_BACK and nxt0_r = '1') then
+          ev_r      <= '1';
+          ev_bank_r <= bank(0);
+          ev_bank_hi_r <= bank(1);
+        end if;
+        if G_WRITE_BACK then
+          if not (wst = W_RUN or (wst = W_BACK and nxt0_r = '0')) then   -- the reader has the banks, or they are empty
+            clr_v <= '1';
+            bank  <= bank + 1;
+          end if;
+        elsif G_FOUR_LINES then
           tag(to_integer(bank)) <= (others => '1');
           bank <= bank + 1;
         else
           bank(0) <= not bank(0);
         end if;
+      end if;
+      if G_WRITE_BACK then
+        -- state
+        v_last  <= v_active - 1;
+        x_last  <= h_active - 2;
+        strip_m <= wb_strip_i;
+        strip_s <= strip_m;
+        rd_hit  <= '1' when tag(to_integer(bank)) = rd_y else '0';
+        act_d   <= rd_act;
+        -- compares one clock before their use: the lines change many clocks before
+        rd_yl   <= '1' when rd_y(G_X_BITS-3 downto 0) = v_last(G_X_BITS-3 downto 0) else '0';
+        rd_yf   <= '1' when rd_y(G_X_BITS-3 downto 0) = v_last(G_X_BITS-3 downto 0) and rd_left(3 downto 1) = 0 else '0';
+        ev_yl   <= '1' when ev_line_r(G_X_BITS-3 downto 0) = v_last(G_X_BITS-3 downto 0) else '0';
+        ev_yf   <= '1' when ev_line_r(G_X_BITS-3 downto 0) = v_last(G_X_BITS-3 downto 0) and ev_left(3 downto 1) = 0 else '0';
+        x_pre   <= x_end - 2;
+        x_nxt   <= x_end + 2;
+        eof_d   <= eof_d(1 downto 0) & eof_t;
+        if sof2 = '1' then
+          show_en <= show_ok;
+        end if;
+        case wst is
+          when W_DIRECT =>
+            if ack_p = eof_t then
+              strip_r <= (others => '0');  -- W_TEE has no strips
+            end if;
+            -- An empty picture before the first one: after a reset of one of the two clock domains the writer
+            -- can have words of the FIFO and an address that is not the start of a picture
+            if en_p = '0' then
+              clean <= '0';
+            elsif clean = '0' and ack_p = eof_t then
+              clean <= '1';
+              eof_t <= not eof_t;
+            end if;
+            if sof2 = '1' and show_ok = '1' and en_p = '1' and ack_p = eof_t and clean = '1' and f_strips(strip_r) = '0' then
+              wst <= W_TEE;
+            end if;
+          when W_TEE =>
+            if eol2 = '1' and y2 = v_last then
+              eof_t <= not eof_t;
+              wst   <= W_SHOW;
+            end if;
+          when W_SHOW =>
+            if sof2 = '1' and scan_p = '1' then
+              wst <= W_DRAIN;
+            elsif sof2 = '1' and en_p = '0' then
+              wst <= W_DIRECT;
+            end if;
+          when W_DRAIN =>
+            if sof2 = '1' then
+              wst   <= W_RUN;
+              first <= '1';
+            end if;
+            stuck    <= (others => '0');
+            rd_act   <= '0';
+            rd_frame <= '0';
+          when W_RUN =>
+            evt := false;
+            got := false;
+            if rd_frame = '0' then
+              rd_last  <= '0';
+              credit   <= to_unsigned(3, 2);
+              rd_x     <= (others => '0');
+              x_beg    <= (others => '0');
+              ev_first <= '1';
+              -- the strips can change here: the writer is empty (ack_p = eof_t)
+              if ack_p = eof_t then
+                strip_r <= (others => '0');
+                x_end   <= x_last;
+                if f_strips(strip_s) = '1' then
+                  strip_r <= strip_s;
+                  x_end   <= resize(unsigned(strip_s(5 downto 0)) & "00000", G_X_BITS) - 2;
+                end if;
+              end if;
+              rd_y <= (others => '0');
+              rd_y(G_X_BITS-2) <= f_strips(strip_r);
+              ev_left <= unsigned(strip_r(9 downto 6));
+              rd_left <= unsigned(strip_r(9 downto 6));
+              if en_p = '0' then
+                wst <= W_BACK;
+              elsif ack_p = eof_t and (pend_p = '1' or first = '1') and strip_m = strip_s and
+                (strip_r = strip_s or (strip_r = (strip_r'range => '0') and f_strips(strip_s) = '0')) then
+                rd_frame <= '1';
+                first    <= '0';
+              end if;
+            else
+              -- request of the next line: its bank is empty
+              if credit /= 0 and ev_ready_i = '1' and ev_r = '0' and (ev_first = '1' or ev_yf = '0') then
+                evt  := true;
+                ev_r <= '1';
+                ev_first <= '0';
+                if ev_first = '1' then
+                  ev_line_r <= (others => '0');
+                  ev_line_r(G_X_BITS-2) <= f_strips(strip_r);
+                  ev_bank_r <= bank(0);
+                  ev_bank_hi_r <= bank(1);
+                else
+                  ev_line_r <= ev_line_r + 1;
+                  if ev_yl = '1' then
+                    ev_line_r <= (others => '0');
+                    ev_line_r(G_X_BITS-1 downto G_X_BITS-2) <= f_next(ev_line_r(G_X_BITS-1 downto G_X_BITS-2));
+                    ev_left <= ev_left - 1;
+                  end if;
+                  ev_bank_r <= not ev_bank_r;
+                  ev_bank_hi_r <= ev_bank_hi_r xor ev_bank_r;
+                end if;
+              end if;
+              -- read of a complete line. Its start gives the bank of the line before to a new line
+              if rd_act = '0' then
+                if rd_hit = '1' and act_d = '0' then
+                  rd_act <= '1';
+                  got    := true;
+                end if;
+              elsif rd_en = '1' then
+                rd_x    <= rd_x + 2;
+                rd_last <= '1' when rd_x = x_pre else '0';
+                if rd_last = '1' then
+                  rd_x    <= x_beg;
+                  rd_last <= '0';
+                  rd_act  <= '0';
+                  rd_y   <= rd_y + 1;
+                  if rd_yl = '1' then
+                    -- the first line of the next strip
+                    rd_y  <= (others => '0');
+                    rd_y(G_X_BITS-1 downto G_X_BITS-2) <= f_next(rd_y(G_X_BITS-1 downto G_X_BITS-2));
+                    rd_left <= rd_left - 1;
+                    rd_x  <= x_nxt;
+                    x_beg <= x_nxt;
+                    x_end <= x_end + (unsigned(strip_r(5 downto 0)) & "00000");
+                  end if;
+                  stuck  <= (others => '0');
+                  clr_v  <= '1';
+                  bank   <= bank + 1;
+                  if rd_yf = '1' then
+                    rd_frame <= '0';
+                    eof_t    <= not eof_t;
+                  end if;
+                end if;
+              end if;
+              if evt and not got then
+                credit <= credit - 1;
+              elsif got and not evt then
+                credit <= credit + 1;
+              end if;
+              -- the end of the mode waits for the end of the picture, but not for lines that never come
+              if sof2 = '1' and en_p = '0' then
+                stuck <= stuck + 1;
+                if stuck = 3 then
+                  rd_frame <= '0';
+                  rd_act   <= '0';
+                  eof_t    <= not eof_t;
+                end if;
+              end if;
+            end if;
+          when W_BACK =>
+            if eol2 = '1' and nxt0_r = '1' then
+              wst   <= W_DIRECT;
+              armed <= (others => '0');
+            end if;
+        end case;
+        -- W_TEE: the pair is complete with the read of the odd pixel
+        we_1 <= rd_en;
+        if wst = W_TEE and de2 = '1' and x2(0) = '1' then
+          we_1 <= '1';
+        end if;
+        we_2 <= we_1;
       end if;
       -- stage 3 registers
       de3   <= de2;
@@ -287,14 +542,62 @@ begin
       data4 <= data3;
       show4 <= show3;
       if rst_i = '1' then
+        clr_v     <= '0';
         bank      <= (others => '0');
         show_line <= '0';
         tag       <= (others => (others => '1'));
         armed     <= (others => '0');
         ev_r      <= '0';
+        wst       <= W_DIRECT;
+        show_en   <= '1';
+        eof_t     <= '0';
+        clean     <= '0';
+        strip_r   <= (others => '0');
+        rd_act    <= '0';
+        rd_frame  <= '0';
+        we_1      <= '0';
+        we_2      <= '0';
       end if;
     end if;
   end process ctl;
+
+  write_back_g : if G_WRITE_BACK generate
+    signal lv_i, lv_m, lv_o : std_logic_vector(3 downto 0) := (others => '0');
+    attribute ASYNC_REG of lv_m, lv_o : signal is "TRUE";
+  begin
+    assert G_FOUR_LINES and G_PPC = 1 and G_X_BITS >= 13
+      report "sgpu_pixel_engine: G_WRITE_BACK requires G_FOUR_LINES, G_PPC = 1 and G_X_BITS >= 13" severity failure;
+    lv_i <= wb_en_i & wb_pend_i & wb_ack_i & wb_scan_i;
+    -- levels from the core clock, each bit alone: two registers
+    level : process (clk_i)
+    begin
+      if rising_edge(clk_i) then
+        lv_m <= lv_i;
+        lv_o <= lv_m;
+      end if;
+    end process level;
+    (en_p, pend_p, ack_p, scan_p) <= lv_o;
+    show_ok   <= '0' when wst = W_DRAIN or wst = W_RUN or wst = W_BACK or (wst = W_SHOW and sof2 = '1' and scan_p = '1') else
+                 '1' when sof2 = '1' else show_en;
+    events_on <= '1' when wst = W_DIRECT or wst = W_TEE or wst = W_SHOW else '0';
+    rd_en     <= rd_act and wb_room_i when wst = W_RUN else '0';
+    wb_we_o   <= we_2;
+    wb_eof_o  <= eof_d(2);                -- after the last word in the FIFO
+    wb_dir_o  <= '1' when wst = W_DIRECT or wst = W_TEE else '0';
+  else generate
+    en_p      <= '0';
+    pend_p    <= '0';
+    ack_p     <= '0';
+    scan_p    <= '0';
+    show_ok   <= '1';
+    events_on <= '1';
+    rd_en     <= '0';
+    wb_we_o   <= '0';
+    wb_eof_o  <= '0';
+    wb_dir_o  <= '1';
+  end generate write_back_g;
+
+  wb_strip_o <= strip_r;
 
   ev_o      <= ev_r;
   ev_line_o <= ev_line_r;

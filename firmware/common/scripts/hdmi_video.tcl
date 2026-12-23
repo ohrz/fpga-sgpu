@@ -34,15 +34,16 @@ proc hdmi_video::frmbuf_common {cell} {
   set_property -dict $cfg $cell
 }
 
-# Reset of a frame buffer: video_aresetn AND a 1-bit GPIO output (Linux reset-gpios,
-# active low, held in reset until the driver probes).
+# Reset of a frame buffer: video_aresetn or a 1-bit GPIO output (Linux reset-gpios, active low, held in reset
+# until the driver probes). The GPIO is on s_axi_aclk. proc_sys_reset makes the reset synchronous to video_aclk.
 proc hdmi_video::frmbuf_reset {prefix} {
   set gpio [create_bd_cell -type ip -vlnv xilinx.com:ip:axi_gpio:2.0 ${prefix}_rst_gpio]
   set_property -dict [list CONFIG.C_GPIO_WIDTH {1} CONFIG.C_ALL_OUTPUTS {1} CONFIG.C_DOUT_DEFAULT {0x00000000}] $gpio
-  set and [create_bd_cell -type ip -vlnv xilinx.com:ip:util_vector_logic:2.0 ${prefix}_rst_and]
-  set_property -dict [list CONFIG.C_OPERATION {and} CONFIG.C_SIZE {1}] $and
-  connect_bd_net [get_bd_pins ${prefix}_rst_gpio/gpio_io_o] [get_bd_pins ${prefix}_rst_and/Op1]
-  connect_bd_net [get_bd_pins video_aresetn] [get_bd_pins ${prefix}_rst_and/Op2]
+  set rst [create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:5.0 ${prefix}_rst]
+  set_property CONFIG.C_AUX_RESET_HIGH {0} $rst
+  connect_bd_net [get_bd_pins video_aclk] [get_bd_pins ${prefix}_rst/slowest_sync_clk]
+  connect_bd_net [get_bd_pins video_aresetn] [get_bd_pins ${prefix}_rst/ext_reset_in]
+  connect_bd_net [get_bd_pins ${prefix}_rst_gpio/gpio_io_o] [get_bd_pins ${prefix}_rst/aux_reset_in]
   connect_bd_net [get_bd_pins s_axi_aclk] [get_bd_pins ${prefix}_rst_gpio/s_axi_aclk]
   connect_bd_net [get_bd_pins s_axi_aresetn] [get_bd_pins ${prefix}_rst_gpio/s_axi_aresetn]
 }
@@ -87,7 +88,7 @@ proc hdmi_video_tx {name} {
   connect_bd_intf_net [get_bd_intf_pins vtc/vtiming_out] [get_bd_intf_pins vid_out/vtiming_in]
 
   connect_bd_net [get_bd_pins video_aclk] [get_bd_pins frmbuf_rd/ap_clk] [get_bd_pins vid_out/aclk]
-  connect_bd_net [get_bd_pins frmbuf_rd_rst_and/Res] [get_bd_pins frmbuf_rd/ap_rst_n]
+  connect_bd_net [get_bd_pins frmbuf_rd_rst/peripheral_aresetn] [get_bd_pins frmbuf_rd/ap_rst_n]
   connect_bd_net [get_bd_pins video_aresetn] [get_bd_pins vid_out/aresetn]
   connect_bd_net [get_bd_pins s_axi_aclk] [get_bd_pins vtc/s_axi_aclk]
   connect_bd_net [get_bd_pins s_axi_aresetn] [get_bd_pins vtc/s_axi_aresetn]
@@ -139,7 +140,7 @@ proc hdmi_video_rx {name} {
   connect_bd_intf_net [get_bd_intf_pins vid_in/video_out] [get_bd_intf_pins frmbuf_wr/s_axis_video]
 
   connect_bd_net [get_bd_pins video_aclk] [get_bd_pins frmbuf_wr/ap_clk] [get_bd_pins vid_in/aclk]
-  connect_bd_net [get_bd_pins frmbuf_wr_rst_and/Res] [get_bd_pins frmbuf_wr/ap_rst_n]
+  connect_bd_net [get_bd_pins frmbuf_wr_rst/peripheral_aresetn] [get_bd_pins frmbuf_wr/ap_rst_n]
   connect_bd_net [get_bd_pins video_aresetn] [get_bd_pins vid_in/aresetn]
   connect_bd_net [get_bd_pins pix_clk] [get_bd_pins vid_in/vid_io_in_clk]
   connect_bd_net [get_bd_pins vid_in_const/dout] [get_bd_pins vid_in/vid_io_in_ce] [get_bd_pins vid_in/aclken] [get_bd_pins vid_in/axis_enable]

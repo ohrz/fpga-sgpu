@@ -14,8 +14,8 @@ The SGPU is a small fixed-function GPU for FPGAs. It draws triangles over a cont
 video in -> SGPU (render one line ahead, blend) -> video out
 ```
 
-The SGPU has no frame buffer for color or depth. It renders each line a few lines before the video output needs
-it. The video stream has the highest priority. The SGPU never stops or changes the video timing.
+The SGPU has no frame buffer for color or depth (exception: the optional write-back mode at overload, section 23). It
+renders each line a few lines before the video output needs it. The video stream has the highest priority. The SGPU never stops or changes the video timing.
 
 The application interface is the sgpuGL triangle profile, a subset of OpenGL ES 1.1 Common-Lite and EGL 1.4
 (`GL_PROFILE.md`). The SGPU is not a general-purpose GPU. It is a deterministic real-time overlay engine.
@@ -24,20 +24,21 @@ The application interface is the sgpuGL triangle profile, a subset of OpenGL ES 
 
 | ID | Requirement |
 |---|---|
-| R1 | No frame buffer and no full Z buffer on the FPGA. DDR holds vertices, jobs and display lists |
+| R1 | No frame buffer and no full Z buffer on the FPGA. DDR holds vertices, jobs and display lists. Exception: finished pictures with `G_WRITE_BACK` (section 23) |
 | R2 | Line buffers only: 4 color lines (`G_FOUR_LINES`) and 2 Z16 lines for each channel |
 | R3 | Low LUT, FF, DSP and BRAM use. A generic removes each optional function |
 | R4 | A small and constant video latency (7 pixel clocks, 11 with the HUD) |
 | R5 | The video continues without interruption, also during an overload |
 | R7 | 3D triangles: transform, projection, light, flat and Gouraud color, correct visibility with Z16 |
 | R8 | Control from a Linux application through UIO |
-| R11 | No DDR access in the pixel path |
+| R11 | No DDR access in the pixel path (not in the write-back mode, section 23) |
 | R12 | Portable VHDL-2008 RTL without vendor primitives in the core |
 | R13 | During an overload, the SGPU drops graphics in a controlled way and counts the drops |
 
 Design principles:
 
-1. Store objects and lists, not images.
+1. Store objects and lists, not images. The only exception is the write-back mode of section 23.
+   It is an option, it is off after a reset, and the driver uses it only at overload.
 2. Compute once for each object. Use additions for each line.
 3. Keep the pixel engine small, deterministic and independent of the content.
 4. Let Linux do the work without a line deadline. Let the FPGA do the work with a line deadline.
@@ -304,7 +305,9 @@ bits 31:16. Each unit after unit 0 has op `CONT` (0xFF).
 | 0x04 | reserved (section 7.8) | – |
 | 0x05 | ITRI: indexed triangle, expanded by the list sort (section 7.9) | 1 |
 | 0x06 | reserved (section 7.8) | – |
-| 0x07 | PTRI: packed triangle, made by the list sort for the fetcher (`G_PACK_TRI`, section 7.9) | 2 to 4 |
+| 0x07 | PTRI: packed triangle, made by the list sort or the CPU for the fetcher (`G_PACK_TRI`, section 7.9) | 2 to 4 |
+| 0x08 | PFLAT: shorter packed triangle, made by the list sort for the fetcher (`G_PACK_FLAT`, section 7.9) | 2 to 3 |
+| 0x0B | IFLAT: an ITRI that becomes a PFLAT, made by the transform unit for the list sort (`G_PACK_FLAT`) | 1 to 2 |
 | 0xFF | CONT: each unit after unit 0 | – |
 
 | Flag | Bit | Meaning |
@@ -402,7 +405,7 @@ The fetcher gives 0 in all other bits, thus these registers are constants.
 | 31:16 | `G_MAX_ACTIVE` |
 
 The Zybo has `CAPS` = 0x0800E8DF. `FILL_OPAQUE` and `FILL_BLEND` count words, thus the fill rate in pixels is
-words × `G_FILL_W` (`sgpu_caps_fill_w()`). `VERSION` (0x004) is 0x00060000 (`C_SGPU_VERSION` in `sgpu_pkg`).
+words × `G_FILL_W` (`sgpu_caps_fill_w()`). With `G_FAST_CLEAR` a clear counts as one word. `VERSION` (0x004) is 0x00060000 (`C_SGPU_VERSION` in `sgpu_pkg`).
 
 ### 7.6 Hardware triangle setup (`sgpu_tri_setup`, option `G_HW_SETUP`)
 
@@ -634,8 +637,9 @@ The software interface is in `sgpu_list.h` (`sgpu_itri()`, `sgpu_ix_index()`, `s
 **Packed triangles (`G_PACK_TRI`, off, needs `G_HW_INDEX` and `G_HW_SETUP`, `CAPS3` bit 24).** A TRI with Z and G has
 7 units, but only 3 of them are necessary. With the option the expander makes a PTRI (op 0x07) from each ITRI, and the
 list fetcher gives the setup the slots of the TRI again. The setup and the walker do not change, and the pixels are
-the same. There is no run-time switch. The CPU still writes TRI entries, they stay unpacked in the same list. The
-driver needs the `CAPS3` bit only for `SGPU_XF_COMPARE` (it compares the packed form of both lists).
+the same. There is no run-time switch. The sort passes entries of the CPU unchanged: a TRI stays unpacked, and a
+PTRI is valid too. sgpuGL writes a PTRI with the `CAPS3` bit if it is shorter than the TRI (not for a flat triangle with
+raster fields), and `SGPU_XF_COMPARE` compares the packed form of both lists.
 
 | Unit | Word 0 | Word 1 | Word 2 | Word 3 |
 |---|---|---|---|---|
@@ -651,6 +655,24 @@ driver needs the `CAPS3` bit only for `SGPU_XF_COMPARE` (it compares the packed 
 - Units: 2 + R + (Z or G). TRI with Z and G: 7 → 3 units, 14 → 6 beats of 64 bits.
 - Without the option a PTRI is an unknown entry of 1 unit.
 - C model: `sgpu_tri_pack()`, `sgpu_tri_unpack()`, `sgpu_list_pack()`.
+
+**Short packed triangles (`G_PACK_FLAT`, off, needs `G_PACK_TRI`).** A triangle with Z and one color (flag Z, not G) has 3 units
+as PTRI. If it is small, it has 2 as PFLAT (op 0x08), plus the raster unit. Order, color and the three depths stay complete.
+The vertices 1 and 2 have only the low 10 bits of x and y.
+
+| Unit | Word 0 | Word 1 | Word 2 | Word 3 |
+|---|---|---|---|---|
+| 0 | op, flags 23:17, bit 16 R, y0 (as PTRI) | 31:16 order, 15:0 x of vertex 0 | 31:24 A, 23:0 RGB | 15:0 y0v, 25:16 x1 9:0, 31:26 y1 5:0 |
+| raster (only with R) | as PTRI | as PTRI | as PTRI | as PTRI |
+| last | CONT, 3:0 y1 9:6, 13:4 x2 9:0, 23:14 y2 9:0 | z0 | z1 | z2 |
+
+- Condition: x and y of vertex 0 fit into 16 bits signed, and each difference to vertex 0 fits into 10 bits signed (28.4: less
+  than 32 pixels). The fetcher then restores each coordinate exactly (`flat_restore`).
+- The F-pass of the transform unit makes the decision and writes the op IFLAT (0x0B) in place of ITRI. The list sort needs the
+  length of each entry in its first pass, before it reads a vertex. The expander checks the condition again with the vertices. If it
+  is not true, the sort counts an error and the list is not shown.
+- The op codes are only between the transform unit, the list sort and the fetcher. The CPU does not write them, and there is no
+  `CAPS` bit. The CPU path still gives PTRI.
 The C models are `sgpu_ix_expand()`, `sgpu_list_sort_ix_ref()` (with the cache model: `IDX_IN`, `IDX_MISS`,
 `IDX_ERR`) and `sgpu_ref_render_ix()`. Tests: `sgpu_sort_gen -c -x` (host, random lists against an independent
 builder and cache model) and `tb_sgpu_list_sort -gG_INDEX=true` with the vectors of `sgpu_sort_gen -v -x` in several
@@ -693,8 +715,11 @@ through `m_xf_axi_*` too, and `m_axi_*` has no transaction: the unit and the fet
 on the other (HP3). `sgpu_axi_rd_share` passes the read addresses of both masters to the port. The fetcher has priority. An
 address that the port did not take yet keeps the port. All bursts have one ID, so the port answers in the order of the addresses:
 a FIFO of one bit for each open burst holds the owner, and the valid of a beat goes to that master only (both masters take each
-beat, the data have no register). The unit has at most one open burst (`G_B_OPEN` of the block), so the data of a fetcher burst
-wait for at most one burst of the unit. The write channels of the port belong to the unit alone. Not possible with
+beat, the data have no register). The unit has at most `G_XF_B_OPEN` open bursts (default 1), so the data of a fetcher burst
+wait for at most that number of bursts of the unit. With `G_XF_B_DYN` the limit is 1 only while the FIFO of the fetcher has less
+than 16 of its 64 units and the fetcher has more of the list to read; else it is `G_XF_B_OPEN`. Bursts that are open when the
+limit falls stay open, and an address that waits for ready is not taken back. At the end of the list and without a list there
+is no brake. The write channels of the port belong to the unit alone. Not possible with
 `G_SORT_SLICE` (the register slice of the read data is not always ready). A reset of the core must find no open burst, as
 without the block.
 
@@ -724,8 +749,8 @@ multiplier. The files `sgpu_xf_light_extended`, `_eye`, `_terms`, `_rgb`, `sgpu_
 
 **Pipeline.** The unit uses the core clock. Each path has at most one wide adder or comparator between two
 registers. The values that the unit calculates from a descriptor are registers without an enable one or two clocks after
-the descriptor read. With `G_XF_VPIPE` the V-pass overlaps matrix and light, normalization and division, and
-projection of consecutive vertices. The F-pass always overlaps consecutive triangles (about 7 clocks for each
+the descriptor read. With `G_XF_VPIPE` the V-pass works on consecutive vertices in five stages: matrix and light, checks
+and normalization, division, projection, depth. The division sets the rate: 14 clocks for each vertex. The F-pass always overlaps consecutive triangles (about 7 clocks for each
 triangle).
 
 **Shared AXI port.** The unit has no own AXI port. `sgpu_core` gives the AXI master of the list sort
@@ -734,6 +759,13 @@ start. The switch gives the bus to the unit when the request is 2 clocks old and
 request after its last write response. Thus the two masters never have bursts at the same time. The read engine uses
 INCR bursts of at most 16 beats (not over a 4 KiB boundary). The write engine writes one burst of 2 beats for each
 unit (at most 32 bursts without a response).
+
+**Merged writes (`G_XF_WMERGE`).** The units go into blocks of 64 bytes in place of the write FIFO, and a block is one burst of 2
+to 8 beats. There are two streams with 4 blocks each: the OUT16 records of the V-pass, and the output list with the clip records.
+A block has only consecutive units, so all write strobes are 1. It is closed at its last unit, by a unit of its stream at
+another address, or at the end of the job. The unit reports the end only when each block is sent and each burst has its response,
+as without the option. The bursts of a stream keep their order; the two streams have no common address. A burst does not cross a
+64-byte boundary, so also no 4 KiB boundary. The option has no `CAPS` bit: the driver sees no difference.
 
 **Generics** of `sgpu_core`. All are ignored if `G_HW_XFORM` is false.
 
@@ -755,9 +787,10 @@ unit (at most 32 bursts without a response).
 | `G_XF_LFAST` | false | false, true | shorter schedule of the light unit, the same sums (needs `G_XF_LPIPE`) |
 | `G_XF_LTAIL` | false | false, true | the light unit starts the next vertex when the last channel went into its end stage (needs `G_XF_LPIPE`) |
 | `G_XF_LQUEUE` | false | false, true | up to 4 vertices in the light unit. The positional lights of consecutive vertices overlap (needs `G_XF_LFAST`, `G_XF_LTAIL`) |
-| `G_XF_LAHEAD` | false | false, true | the light unit issues the dot products and the specular power of the next vertex in the free lane clocks of the vertex before (needs `G_XF_LQUEUE`) |
+| `G_XF_LAHEAD` | false | false, true | the light unit issues the dot products and the specular power of the next vertex in the free lane clocks of the vertex before. The sums and the end stage of consecutive vertices overlap too (needs `G_XF_LQUEUE`) |
 | `G_XF_FCHASE` | false | false, true | the F-pass starts during the V-pass of its own descriptor. A triangle waits until its three vertices are in the store (needs `G_XF_DPIPE`) |
 | `G_XF_COPY` | false | false, true | copy descriptors: units of the CPU go into the output list at their place (`CAPS3` bit 27) |
+| `G_XF_WMERGE` | false | false, true | write bursts of up to 64 bytes in place of 16 bytes |
 | `G_XF_DPIPE` | false | false, true | the V-pass of a descriptor overlaps the F-pass of the one before. The vertex store is a ring |
 | `G_XF_SHARE_MUL` | false | false, true | shared multiplier for area |
 | `G_XF_PROFILE` | false | false, true | counters of the V-pass (`CAPS` bit 15) |
@@ -860,6 +893,22 @@ on the pixel port (two clocks of read latency).
 **`G_SPLIT_COLOR`.** Each lane has one RAM for the even words and one RAM for the odd words. The fill side has a
 second (read) address. Thus a translucent read and an older write occur in the same clock if their
 words have different parities (section 11).
+
+**`G_FAST_CLEAR`.** `glClear` is an opaque RECT with all pixels of each line. Without the option it writes all words of
+the line (240 of about 2,222 clocks at 1080p60 with `G_FILL_W` = 8). With the option the RAMs store pixel XOR key:
+
+1. The key is 0 at the start of a line. If the first span of the line has all pixels of the line and is opaque, without
+   Z, color planes, stencil, protected bytes, a blend code and a logic operation, the fill unit takes its color as key.
+   The span takes one clock. Any other first span is drawn as before, and the key stays 0 for this line.
+2. The bank is empty at this time (read and clear, above). A word without a write is thus 0, and 0 XOR key is the clear
+   color. No valid bit for each word is necessary.
+3. The fill unit does the XOR for its reads and writes. The key goes to the pixel clock with the done event of the line,
+   and `sgpu_line_buffer` has a key for each bank. The pixel port does the XOR after its output register. The latency
+   does not change.
+
+The key has 25 bits: R, G, B and one bit for the 8 alpha bits. A second full span later in the line is drawn as before.
+A line abort and `G_WRITE_BACK` with strips need no other rule: the key is a part of the line in its bank. In a strip,
+"all pixels" is the width of the strip.
 
 **`G_FOUR_LINES`** (needs `G_SPLIT_COLOR`). The color buffer has 4 banks. The bank number has 2 bits. The Z buffer
 keeps 2 lines (section 12).
@@ -994,6 +1043,7 @@ Options:
 | `G_SPLIT_COLOR` | even and odd word RAMs with separate read and write addresses (section 8.1) |
 | `G_COLOR_HOLD` | a hold register for one color write (needs `G_SPLIT_COLOR`). A read waits only if both the hold register and stage 5 have its parity |
 | `G_LANE_HAZ` | a word waits for an older word of the same address only if both write a common lane. The line walker gives the lanes of the first word of a span with the span (`f_fmask_o`, computed before the span FIFO) |
+| `G_FAST_CLEAR` | the clear of a complete line takes one clock (section 8.1). The line walker gives a bit "all pixels of the line" with each span (`f_full_o`) |
 | `G_ZFUNC` | the depth function of the span in place of LESS |
 | `G_COLOR_MASK` | read destination even for opaque masked spans. For each protected byte the existing blend computes `0 + div255(dst * 255)`. Other bytes use the original alpha. Z writes do not depend on the byte mask. |
 
@@ -1201,6 +1251,19 @@ list becomes active. This is safe because the sort starts only without a pending
 (`LIST_COMMIT`) has no table, and with `LIST_MAX` /= 0 there is no jump: then only steps 1, 3 and 4 operate. The jump needs
 166 to 287 clocks on average from the drop to the next entry at the walker (simulation, 40 clocks memory latency).
 
+**Late skip (`G_LINE_SKIP`, `WALK_LIMIT` bit 17).** A scene can have more list units in a line than the port or the setup can
+deliver in the line time (features L3: about 5,300 clocks of list reads and 5,500 clocks of setup for a line of 2,250). The active
+array is then not full. Without this bit the walker finishes each late line without spans, because the objects of the
+line can also be in the lines below. It never gets its time back, and all lines down to the end of the picture have no
+overlay. With the bit the skip above (steps 2 to 4) also starts when all of these are true:
+
+- the walk has no spans any more: the line was aborted, or nobody shows it
+- the walker waits for the next entry of the list (it does not wait while entries come in time)
+- the line is not line 0: large objects start there
+
+The objects that are not at the walker at this time are lost for all their lines. A partial line and missing objects replace
+the black lines. A frame without an aborted or missed line does not change. `WALK_DROP` does not count these objects.
+
 **Front to back order (driver).** The walker keeps the first objects in draw order, thus the near objects must come
 first. The driver changes the sequence of draw calls that the transform unit draws, if each of them is opaque with
 `GL_LESS`, depth test and depth write, and has no stencil, logic operation, color mask, texture or pattern. Each other
@@ -1304,7 +1367,7 @@ counters of the core side to zero.
 |---|---|---|---|
 | 0x000 | `ID` | ro | 0x53475055 ("SGPU") |
 | 0x004 | `VERSION` | ro | 0x00060000 |
-| 0x008 | `CTRL` | rw | 1:0 mode (section 5), 5:4 pattern, 8 clear, 12 list (0 test rectangles, 1 display list) |
+| 0x008 | `CTRL` | rw | 1:0 mode (section 5), 5:4 pattern, 8 clear, 12 list (0 test rectangles, 1 display list), 13 write-back (`G_WRITE_BACK`, section 23; each write of `CTRL` sets it) |
 | 0x00C | `STATUS` | ro | 0 video present, 1 commit pending |
 | 0x010 | `VIDEO_SIZE` | ro | 12:0 active pixels of a line, 28:16 lines |
 | 0x014 | `H_TOTAL` | ro | pixel clocks of a line |
@@ -1315,9 +1378,9 @@ counters of the core side to zero.
 | 0x028 | `LINE_MISS` | ro | lines without overlay |
 | 0x02C | `FILL_ABORT` | ro | lines that the fill side stopped |
 | 0x030 | `FILL_MAX_CLOCKS` | ro | maximum fill clocks for each line |
-| 0x034 | `FILL_OPAQUE` | ro | opaque words of the fill unit |
+| 0x034 | `FILL_OPAQUE` | ro | opaque words of the fill unit (`G_FAST_CLEAR`: one word for the clear of a line) |
 | 0x038 | `FILL_BLEND` | ro | blended words of the fill unit |
-| 0x03C | `WALK_LIMIT` | rw | 15:0 active objects of a line while the line walker is late (`G_LATE_LIMIT`, `CAPS3` bit 25, section 16.4). 0 (reset): no limit. Without the option it reads 0. 16 line skip (`G_LINE_SKIP`, `CAPS3` bit 26), 0 after a reset |
+| 0x03C | `WALK_LIMIT` | rw | 15:0 active objects of a line while the line walker is late (`G_LATE_LIMIT`, `CAPS3` bit 25, section 16.4). 0 (reset): no limit. Without the option it reads 0. 16 line skip, 17 late skip (`G_LINE_SKIP`, `CAPS3` bit 26), 0 after a reset |
 | 0x040 | `LIST_NEXT` | rw | 31:4 address of the next display list |
 | 0x044 | `LIST_ACTIVE` | ro | address of the active display list |
 | 0x048 | `LIST_MAX` | rw | 23:0 maximum units of a list (0: no limit) |
@@ -1346,6 +1409,9 @@ counters of the core side to zero.
 | 0x100 + 16 k | `RECT_X`, `RECT_Y`, `RECT_COLOR`, `RECT_CTRL` | rw | test rectangles (`G_DIAGNOSTICS`) |
 | 0x200 .. 0x278 | `XF_*` | | transform and light unit (section 7.10) |
 | 0x280 .. 0x28C | HUD | | section 9.1 |
+| 0x2A0 | `WB_BASE` | rw | `G_WRITE_BACK`: 31:25 address of the picture memory (32 MiB, picture k = 1 to 3 at k · 8 MiB). 9:6 vertical strips (0 none, 2 to 15), 5:0 width of a strip in units of 32 pixels (number × width = line) |
+| 0x2A4 | `WB_STAT` | ro | 0 option, 1 direct mode, 2 the reader shows a picture, 3 a picture waits, 5:4 displayed picture, 6 busy, 7 write error, 13:8 displayed pictures (modulo 64) |
+| 0x2A8 | `WB_LINE` | rw | 12:0 core clocks between two lines of the display (rw), 31:16 lines that would be late in the direct mode (ro, `CTRL.clear`) |
 
 sgpuGL gives the counters to the application (`sgpuGetFrameStats`, `GL_PROFILE.md` section 4.12). The CPU
 values (CPU time, list sizes, fall backs) come from sgpuGL.
@@ -1380,6 +1446,7 @@ does.
 | – | `tb_sgpu_fill_unit`, `tb_sgpu_list_fetch`, `tb_sgpu_hud_overlay` | the fill unit, the list fetcher, the HUD mask |
 | – | `tb_sgpu_list_sort`, `tb_sgpu_sort_sys` | list sort and index expander |
 | – | `tb/unit/xform`, `tb_sgpu_xf_sys` | transform and light unit, a frame of sgpuGL on `sgpu_core` |
+| – | `tb_sgpu_write_back` (`run-write-back`, `run-write-back-fit`) | write-back: each picture on the display is complete, mode changes, resets, strips |
 | – | `sh sw/build.sh host check` | `sgpu_xf_check`, mutations, `sgpugl_check`, `sgpugl_xf_check`, `sgpu_math_check` |
 
 `make SIM=nvc test-unit` runs the test benches.
@@ -1398,3 +1465,67 @@ On the board, `SGPU_XF_COMPARE=1` compares the list of the hardware with the sof
 | O20 | The timing margin on the Zybo is negative ([PERFORMANCE.md](PERFORMANCE.md)) |
 | O22 | Some benchmark levels need more than 2,048 active objects and more fill for each line |
 | O23 | The CPU time of the driver limits scenes with some thousand draw calls (light set-up and descriptors) |
+
+## 23. Write-back at overload (`G_WRITE_BACK`)
+
+In the direct mode a line has a deadline: about 2,250 core clocks at 1080p60. If a scene needs more, a part of the
+picture is missing. The write-back mode has no deadline. The same fill unit draws the lines at its own rate, the lines
+go to the DDR memory, and the display shows complete pictures only. The cost: the frame rate is the rate of the
+hardware, a frame comes 1 to 2 display frames later, and each new picture is written to the DDR (8.3 MB at
+1080p). The read of the display is there in each mode.
+
+The mode is an option on each level:
+
+| Level | Rule |
+|---|---|
+| Bitstream | generic `G_WRITE_BACK` (default false: no logic, the reader addresses pass without a change), only the wrapper of the Zybo has it (`G_WRITE_BACK true` in `sgpu_config.tcl`). Needs `G_FOUR_LINES` and `G_SCISSOR` |
+| Detection | `CAPS3` bit 30. Without it the registers read 0 and the driver does not write them |
+| Permission | `SGPU_WRITEBACK`: 0 never, 1 or not set at overload, 2 always (tests). Also 24 MiB free in the list window, and a display frame buffer of the size of the mode with 32 bits for each pixel. Else: the direct mode and one line in the log |
+| Choice | on after 3 frames with late lines or lost objects, not in the first 10 frames of a program; off after 2 seconds without a line that would be late in the direct mode (`WB_LINE`). If the overload comes back within 3 s, the next change back needs twice the time (up to 64 s) |
+
+### 23.1 Data path
+
+```
+direct:      line buffer -> pixel engine -> blend over the frame buffer reader -> display
+write-back:  line buffer -> pixel engine -> sgpu_write_back -> DDR (3 pictures) -> frame buffer reader -> display
+```
+
+`sgpu_write_back` (`rtl/pixel`) has a FIFO of 32 words of two pixels (distributed RAM), a writer (bursts of 128 bytes,
+at most 8 open), the choice of the buffers, and an address exchange for the frame buffer reader. The read
+address of the reader goes through the entity. At the first address of a frame, and only there, the entity selects the
+picture that the reader gets. The reader and its Linux driver do not see this. Thus no second reader and no
+second DDR port are necessary: on the Zybo the frame buffer reader uses only the read channels of HP0, and the pictures
+use its write channels.
+
+The pictures are XRGB8888 at `WB_BASE` + k · 8 MiB, k = 1 to 3. One is on the display, one can wait for the display, and
+one gets the new frame. No address depends on the content, thus a write outside of these 24 MiB is not possible.
+
+### 23.2 States of the pixel engine
+
+| State | Function |
+|---|---|
+| `W_DIRECT` | the direct mode |
+| `W_TEE` | one frame as in the direct mode, and also to the memory: the picture for the change |
+| `W_SHOW` | direct mode until the reader shows this picture |
+| `W_DRAIN` | one frame without overlay and line requests: the line buffer becomes empty |
+| `W_RUN` | write-back: the engine requests up to 3 lines ahead and reads two pixels in each clock. A new frame starts when the writer is free and a new list waits |
+| `W_BACK` | the line requests of the direct mode start with the next frame |
+
+The change has no black and no mixed frame in both directions. After a reset, and when `CTRL` is written without bit 13
+(as each driver without this option does), the reader gets its own addresses at the next frame start.
+
+### 23.3 Vertical strips
+
+The active list has room for `G_MAX_ACTIVE` objects of a line. More objects are lost, also without a deadline.
+`WB_BASE` 9:0 divides the picture into 2 to 15 vertical strips. The hardware then draws the list one time for each strip,
+the setup drops the triangles outside of the strip, and the walker clips the spans to it. Only the objects of the strip
+need an entry. The driver uses strips only for frames that lose objects (`WALK_DROP`), because the list read and the
+setup then run one time for each strip. The upper two bits of the line number have a code of the strip (1 for the first
+one, then 2 and 3 in turn), a list change waits for the end of the last strip. If a line of a strip has more objects than the active list
+with 15 strips too, they are lost (forest L3, some frames).
+
+### 23.4 End of a program
+
+`sw_term` and the signal handlers of the driver clear bit 13. A program that dies without them (SIGKILL) cannot do this.
+For this case the driver starts a small guard process: it waits for the end of the program, clears the bit, waits until no job,
+sort or list swap is open, and gives the console back. An open swap must end first: with the list mode off it never ends.

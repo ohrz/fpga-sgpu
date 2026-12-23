@@ -184,6 +184,9 @@ entity sgpu_core is
                                                 -- late (CAPS3 bit 25; needs G_FOUR_LINES)
     G_LINE_SKIP      : boolean  := false;       -- WALK_LIMIT bit 16: when the active list is full, the list fetcher
                                                 -- jumps to the first entry of the next line (CAPS3 bit 26; needs G_HW_SORT)
+                                                -- bit 17: also when a late line waits for the list
+    G_WRITE_BACK     : boolean  := false;       -- overload mode: complete pictures through the memory (m_wb_axi_*, scan_*,
+                                                -- sgpu_write_back; CAPS3 bit 30; needs G_FOUR_LINES, G_SCISSOR and G_PPC = 1)
     G_COLOR_HOLD     : boolean  := false;       -- hold register of a color write (needs G_SPLIT_COLOR)
     -- the read data of the fill port from the output registers of the line buffer RAMs (no
     -- register of 32 * G_FILL_W bits in the fill unit); same latency
@@ -216,12 +219,26 @@ entity sgpu_core is
     G_SETUP_STREAM   : natural  := 0;
     -- the fill unit waits for an older word of the same address only if both write a common pixel
     G_LANE_HAZ       : boolean  := false;
+    -- the clear of a complete line (an opaque RECT, the first object of the line) takes one clock of the fill unit,
+    -- not one for each word: the line buffer keeps the color of the clear (sgpu_line_buffer)
+    G_FAST_CLEAR     : boolean  := false;
     -- the transform unit has its own AXI master m_xf_axi_* (needs G_HW_XFORM): a job can run while the sort of the
     -- frame before runs. Without it both share m_sort_axi_* and never run at the same time
     G_XF_PORT        : boolean  := false;
     -- with G_XF_PORT: the list fetcher reads through m_xf_axi_* too (sgpu_axi_rd_share, the fetcher has priority),
     -- and m_axi_* has no transaction. The unit, the fetcher and the sort then need two ports, not three
-    G_XF_SHARE       : boolean  := false
+    G_XF_SHARE       : boolean  := false;
+    -- with G_XF_SHARE: open read bursts of the transform unit at the shared port (0: no limit). More: a job beside a
+    -- list fetch is faster, but the fetcher waits for more bursts
+    G_XF_B_OPEN      : natural  := 1;
+    -- with G_XF_B_OPEN > 1: only 1 open burst of the unit while the FIFO of the list fetcher has less than 16 units and
+    -- the list has more
+    G_XF_B_DYN       : boolean  := false;
+    -- write bursts of the transform unit: up to 4 units (64 bytes) in one burst, false: one burst for each unit
+    G_XF_WMERGE      : boolean  := false;
+    -- small triangles with Z and one color as PFLAT (2 units, not 3) in the sorted list; needs G_PACK_TRI and
+    -- G_ZBUFFER, no CAPS3 bit (the format is not visible to the CPU)
+    G_PACK_FLAT      : boolean  := false
     );
   port (
     core_clk_i    : in  std_logic;
@@ -317,6 +334,29 @@ entity sgpu_core is
     m_xf_axi_bresp   : in  std_logic_vector(1 downto 0) := "00";
     m_xf_axi_bvalid  : in  std_logic := '0';
     m_xf_axi_bready  : out std_logic;
+    -- write-back (G_WRITE_BACK): write master for the pictures (bursts of 16 beats, one core clock), and
+    -- the read address of the frame buffer reader (on the same clock): scan_araddr_o goes to the memory,
+    -- all other signals of the reader do not change. Without the generic scan_araddr_o = scan_araddr_i
+    m_wb_axi_awaddr  : out std_logic_vector(31 downto 0);
+    m_wb_axi_awlen   : out std_logic_vector(7 downto 0);
+    m_wb_axi_awsize  : out std_logic_vector(2 downto 0);
+    m_wb_axi_awburst : out std_logic_vector(1 downto 0);
+    m_wb_axi_awcache : out std_logic_vector(3 downto 0);
+    m_wb_axi_awprot  : out std_logic_vector(2 downto 0);
+    m_wb_axi_awvalid : out std_logic;
+    m_wb_axi_awready : in  std_logic := '0';
+    m_wb_axi_wdata   : out std_logic_vector(63 downto 0);
+    m_wb_axi_wstrb   : out std_logic_vector(7 downto 0);
+    m_wb_axi_wlast   : out std_logic;
+    m_wb_axi_wvalid  : out std_logic;
+    m_wb_axi_wready  : in  std_logic := '0';
+    m_wb_axi_bresp   : in  std_logic_vector(1 downto 0) := "00";
+    m_wb_axi_bvalid  : in  std_logic := '0';
+    m_wb_axi_bready  : out std_logic;
+    scan_araddr_i    : in  std_logic_vector(31 downto 0) := (others => '0');
+    scan_arvalid_i   : in  std_logic := '0';
+    scan_arready_i   : in  std_logic := '0';
+    scan_araddr_o    : out std_logic_vector(31 downto 0);
     irq_o         : out std_logic;
 
     vid_clk_i     : in  std_logic;
@@ -397,6 +437,7 @@ architecture rtl of sgpu_core is
     if G_HW_XFORM and G_XF_COPY then caps(27) := '1'; end if;
     if G_HW_XFORM and G_XF_PORT then caps(28) := '1'; end if;
     if G_HW_XFORM and G_XF_PORT and G_XF_SHARE then caps(29) := '1'; end if;
+    if G_WRITE_BACK then caps(30) := '1'; end if;
     return caps;
   end function f_caps3;
   constant C_CAPS2     : std_logic_vector(31 downto 0) := f_caps2;
@@ -410,8 +451,13 @@ architecture rtl of sgpu_core is
   signal cfg_tick          : unsigned(5 downto 0) := (others => '0');
   signal ev_c              : std_logic;
   constant C_LINE_EVENT_W : positive := G_X_BITS + 1 + f_b2n(G_FOUR_LINES);
+  constant C_DONE_W : positive := C_LINE_EVENT_W + 25 * f_b2n(G_FAST_CLEAR);   -- with the clear color of the line
   signal ev_vec_c          : std_logic_vector(C_LINE_EVENT_W-1 downto 0);
-  signal ev_payload_p, done_payload_c : std_logic_vector(C_LINE_EVENT_W-1 downto 0);
+  signal ev_payload_p      : std_logic_vector(C_LINE_EVENT_W-1 downto 0);
+  signal done_payload_c    : std_logic_vector(C_DONE_W-1 downto 0);
+  signal f_full            : std_logic;
+  signal u_key, lb_p_key : std_logic_vector(24 downto 0);   -- G_FAST_CLEAR (0 without)
+  signal lb_p_key_bank     : std_logic_vector(1 downto 0);
   signal ev_hi_p, ev_hi_c, done_hi_w, done_hi_p : std_logic;
   signal done_ready_c : std_logic;
   signal fill_hi, write_hi, pixel_hi : std_logic;
@@ -478,10 +524,12 @@ architecture rtl of sgpu_core is
   signal xf_clip_base, xf_clip_len : unsigned(31 downto 0);
   signal xf_job, xf_out, xf_len : unsigned(31 downto 0) := (others => '0');
   signal xf_err            : std_logic_vector(7 downto 0) := (others => '0');
-  signal xf_cnt            : std_logic_vector(21*32-1 downto 0) := (others => '0');
-  signal xf_v_profile      : std_logic_vector(127 downto 0) := (others => '0');
+  signal xf_cnt            : std_logic_vector(31 downto 0) := (others => '0');
+  signal xf_cnt_rd         : std_logic;
+  signal xf_cnt_a          : unsigned(4 downto 0);
   -- entries: fe_* list fetcher output, wk_* line walker input
   signal fe_valid, fe_rd   : std_logic;
+  signal fe_low            : std_logic;                    -- the list fetcher needs data soon (G_XF_B_DYN)
   -- read channels of the list fetcher: to m_axi_*, or with G_XF_SHARE to the port of the transform unit
   signal fa_araddr : std_logic_vector(31 downto 0);
   signal fa_arlen  : std_logic_vector(7 downto 0);
@@ -526,7 +574,7 @@ architecture rtl of sgpu_core is
   signal walk_limit : unsigned(15 downto 0);
   -- G_LINE_SKIP: enable, walker to fetcher, line table of the list sort
   constant C_LT_BITS : positive := 21;   -- lists up to 2,097,151 units (list buffer of 32 MiB)
-  signal line_skip, skip_w : std_logic;
+  signal line_skip, late_skip, skip_w : std_logic;
   signal skip_next : unsigned(G_X_BITS-1 downto 0);
   signal lt_we, lt_ok : std_logic := '0';
   signal lt_line   : unsigned(C_COORD_BITS-1 downto 0) := (others => '0');
@@ -542,7 +590,7 @@ architecture rtl of sgpu_core is
   signal ev_p, ev_bank_p   : std_logic;
   signal ev_line_p         : unsigned(G_X_BITS-1 downto 0);
   signal done_val_p        : std_logic;
-  signal done_vec_p        : std_logic_vector(C_LINE_EVENT_W-1 downto 0);
+  signal done_vec_p        : std_logic_vector(C_DONE_W-1 downto 0);
   signal st_val_p          : std_logic;
   signal h_active_p, v_active_p : unsigned(G_X_BITS-1 downto 0);
   signal h_total_p         : unsigned(15 downto 0);
@@ -552,6 +600,19 @@ architecture rtl of sgpu_core is
   signal lb_p_en, lb_p_bank : std_logic;
   signal lb_p_x            : unsigned(G_X_BITS-1 downto 0);
   signal lb_p_q            : std_logic_vector(G_PPC*32-1 downto 0);
+  signal lb_p_pair         : std_logic;
+  signal lb_p_pair_q       : std_logic_vector(63 downto 0);
+  constant C_STRIPS        : boolean := G_WRITE_BACK;   -- vertical strips of the write-back mode
+  signal wb_reg, wb_en, wb_show : std_logic;
+  signal wb_base           : std_logic_vector(6 downto 0);
+  signal wb_strip, wb_strip_p, wb_strip_c : std_logic_vector(9 downto 0);
+  signal win_lo, win_hi    : unsigned(10 downto 0);
+  signal wb_line           : unsigned(12 downto 0);
+  signal wb_late           : unsigned(15 downto 0);
+  signal frame_keep, frame_1 : std_logic;            -- a strip after the first one; frame_w without them
+  signal wb_stat           : std_logic_vector(15 downto 0);
+  signal wb_ack, wb_scan, wb_nolim : std_logic;
+  signal wb_we_p, wb_room_p, wb_eof_p, wb_dir_p, ev_ready_p : std_logic;
   signal pix_de, pix_hs, pix_vs, hud_busy : std_logic;
   signal pix_rgb : std_logic_vector(G_PPC*24-1 downto 0);
 
@@ -584,7 +645,7 @@ begin
   regs : entity work.sgpu_axil_regs
     generic map (G_NUM_RECT => G_NUM_RECT, G_X_BITS => G_X_BITS, G_PRESENT_CLKS => G_PRESENT_CLKS,
                  G_DIAGNOSTICS => G_DIAGNOSTICS, G_HUD => G_HUD, G_LATE_LIMIT => G_LATE_LIMIT,
-                 G_LINE_SKIP => G_LINE_SKIP,
+                 G_LINE_SKIP => G_LINE_SKIP, G_WRITE_BACK => G_WRITE_BACK,
                  G_SORT => G_HW_SORT, G_INDEX => G_HW_INDEX, G_XFORM => G_HW_XFORM)
     port map (
       clk_i         => core_clk_i,
@@ -612,6 +673,13 @@ begin
       clear_o       => clear_c,
       walk_limit_o  => walk_limit,
       line_skip_o   => line_skip,
+      late_skip_o   => late_skip,
+      wb_en_o       => wb_reg,
+      wb_base_o     => wb_base,
+      wb_strip_o    => wb_strip,
+      wb_line_o     => wb_line,
+      wb_late_i     => wb_late,
+      wb_stat_i     => wb_stat,
       rect_x_o      => rect_x,
       rect_y_o      => rect_y,
       rect_color_o  => rect_color,
@@ -633,7 +701,7 @@ begin
       commit_o      => r_commit,
       pending_i     => pending,
       list_active_i => list_active,
-      frame_i       => frame_w,
+      frame_i       => frame_1,
       swap_i        => swap,
       irq_o         => irq_o,
       fill_opaque_i => fill_opaque,
@@ -678,8 +746,9 @@ begin
       xf_busy_i     => xf_busy,
       xf_done_i     => xf_done,
       xf_err_i      => xf_err,
-      xf_cnt_i      => xf_cnt,
-      xf_v_profile_i => xf_v_profile);
+      xf_cnt_rd_o   => xf_cnt_rd,
+      xf_cnt_a_o    => xf_cnt_a,
+      xf_cnt_i      => xf_cnt);
 
   -- source select
   run_n <= '1' when list_c = '1' and (list_run = '1'
@@ -698,6 +767,7 @@ begin
   end process run_p;
 
   ev_t        <= ev_c and not run_n;
+  frame_1     <= frame_w and not frame_keep;
   ev_w        <= ev_c and run_n;
   done_c      <= done_w when list_run = '1' else done_t;
   done_line_c <= done_line_w when list_run = '1' else done_line_t;
@@ -774,6 +844,8 @@ begin
 
   assert not G_PACK_TRI or (G_HW_INDEX and G_HW_SETUP)
     report "G_PACK_TRI requires G_HW_INDEX and G_HW_SETUP" severity failure;
+  assert not G_PACK_FLAT or (G_PACK_TRI and G_ZBUFFER)
+    report "G_PACK_FLAT requires G_PACK_TRI and G_ZBUFFER" severity failure;
   assert not G_LINE_SKIP or G_HW_SORT
     report "G_LINE_SKIP requires G_HW_SORT" severity failure;
   assert G_SETUP_STREAM = 0 or (G_HW_SETUP and not G_RECIP_PLANES)
@@ -785,7 +857,8 @@ begin
       G_BLEND_FULL => G_BLEND_FULL, G_ZFUNC => G_ZFUNC, G_COLOR_MASK => G_COLOR_MASK,
                  G_LOGIC_OP => G_LOGIC_OP, G_STENCIL => G_STENCIL, G_SCISSOR => G_SCISSOR,
                  G_TEXTURE => G_TEXTURE or G_PATTERN, G_POLY_OFFSET => G_POLY_OFFSET,
-                 G_PACK_TRI => G_PACK_TRI, G_LINE_SKIP => G_LINE_SKIP, G_LINES => G_V_ACTIVE, G_LT_BITS => C_LT_BITS)
+                 G_PACK_TRI => G_PACK_TRI, G_PACK_FLAT => G_PACK_FLAT,
+                 G_LINE_SKIP => G_LINE_SKIP, G_LINES => G_V_ACTIVE, G_LT_BITS => C_LT_BITS)
     port map (
       clk_i         => core_clk_i,
       rst_i         => core_rst_i,
@@ -802,9 +875,11 @@ begin
       pending_o     => f_pending,
       swap_o        => swap,
       frame_i       => frame_w,
+      keep_i        => frame_keep,
       n_valid_o     => fe_valid,
       n_entry_o     => fe_entry,
       n_rd_i        => fe_rd,
+      low_o         => fe_low,
       m_araddr_o    => fa_araddr,
       m_arlen_o     => fa_arlen,
       m_arsize_o    => m_axi_arsize,
@@ -843,6 +918,8 @@ begin
   end generate fetch_port_g;
   assert not G_XF_SHARE or (G_XF_PORT and G_LIST_DATA_W = 64 and not G_SORT_SLICE)
     report "G_XF_SHARE requires G_XF_PORT, G_LIST_DATA_W = 64 and not G_SORT_SLICE" severity failure;
+  assert not G_XF_B_DYN or (G_HW_SORT and G_HW_XFORM and G_XF_SHARE and G_XF_B_OPEN > 1)
+    report "G_XF_B_DYN requires G_XF_SHARE and G_XF_B_OPEN > 1" severity failure;
 
   no_xport_g : if not G_XF_PORT generate
     m_xf_axi_araddr <= (others => '0');
@@ -905,7 +982,7 @@ begin
     sort : entity work.sgpu_list_sort
       generic map (G_ADDR_W => 32, G_LINES => G_V_ACTIVE, G_BURST => 16, G_MAX_OUT => 4, G_MAX_WR => 16,
                    G_FIFO => 64, G_INDEX => G_HW_INDEX, G_BOUND_OUTPUT => true,
-                   G_VC_LINES => 512, G_LQ => 16, G_FILLS => 8, G_PACK_TRI => G_PACK_TRI,
+                   G_VC_LINES => 512, G_LQ => 16, G_FILLS => 8, G_PACK_TRI => G_PACK_TRI, G_PACK_FLAT => G_PACK_FLAT,
                    G_LT_BITS => C_LT_BITS)
       port map (
         clk_i         => core_clk_i,
@@ -1071,13 +1148,14 @@ begin
                      G_ZFUNC => G_ZFUNC, G_ALPHA_TEST => G_XF_ALPHA_TEST, G_CLIPX => G_XF_CLIPX,
                      G_LIGHT_SPEC => G_XF_LIGHT_SPEC, G_LIGHT_FULL => G_XF_LIGHT_FULL,
                      G_RASTER => G_XF_RASTER, G_FOG => G_XF_FOG, G_FOG_EXP => G_XF_FOG_EXP,
-                     G_POFS => G_XF_RASTER and G_HW_SETUP and G_ZBUFFER and G_POLY_OFFSET, G_COPY => G_XF_COPY)
+                     G_POFS => G_XF_RASTER and G_HW_SETUP and G_ZBUFFER and G_POLY_OFFSET, G_COPY => G_XF_COPY,
+                     G_PACK_FLAT => G_PACK_FLAT, G_WMERGE => G_XF_WMERGE)
         port map (
           clk_i => core_clk_i, rst_i => core_rst_i, start_i => xf_start, chain_i => xf_chain, job_i => xf_job,
            out_i => xf_out, out_len_i => xf_len, busy_o => xf_busy, done_o => xf_done, chain_o => xf_chain_o,
            clip_base_i => xf_clip_base, clip_len_i => xf_clip_len,
            clip_hold_i => xf_clip_hold, clip_held_o => xf_clip_held,
-          axi_err_o => xf_err, cnt_o => xf_cnt, v_profile_o => xf_v_profile, req_o => xf_req, grant_i => xf_own,
+          axi_err_o => xf_err, cnt_rd_i => xf_cnt_rd, cnt_a_i => xf_cnt_a, cnt_o => xf_cnt, req_o => xf_req, grant_i => xf_own,
           m_araddr_o => xm_araddr, m_arlen_o => xm_arlen, m_arsize_o => xm_arsize, m_arburst_o => xm_arburst,
           m_arcache_o => xm_arcache, m_arprot_o => xm_arprot, m_arvalid_o => xm_arvalid,
           m_arready_i => xm_arready, m_rdata_i => xs_rdata, m_rresp_i => xs_rresp,
@@ -1196,10 +1274,11 @@ begin
         -- size, burst, cache and prot values of both are the same constants)
         share_g : if G_XF_SHARE generate
           share : entity work.sgpu_axi_rd_share
+            generic map (G_B_OPEN => G_XF_B_OPEN, G_B_DYN => G_XF_B_DYN)
             port map (
               clk_i => core_clk_i, rst_i => core_rst_i,
               a_araddr_i => fa_araddr, a_arlen_i => fa_arlen, a_arvalid_i => fa_arvalid,
-              a_arready_o => fa_arready, a_rvalid_o => fa_rvalid,
+              a_arready_o => fa_arready, a_rvalid_o => fa_rvalid, a_low_i => fe_low,
               b_araddr_i => xm_araddr, b_arlen_i => xm_arlen, b_arvalid_i => xm_arvalid,
               b_arready_o => xm_arready, b_rvalid_o => xr_valid,
               m_araddr_o => m_xf_axi_araddr, m_arlen_o => m_xf_axi_arlen, m_arvalid_o => m_xf_axi_arvalid,
@@ -1315,10 +1394,13 @@ begin
                    G_GOURAUD => G_GOURAUD, G_WALK_MASK => true, G_BLEND_FULL => G_BLEND_FULL, G_ZFUNC => G_ZFUNC,
                    G_COLOR_MASK => G_COLOR_MASK, G_LOGIC_OP => G_LOGIC_OP,
                    G_SCISSOR => G_SCISSOR, G_STENCIL => G_STENCIL, G_TEXTURE => G_TEXTURE or G_PATTERN,
-                   G_POLY_OFFSET => G_POLY_OFFSET, G_PLANE_DIV => G_SETUP_STREAM)
+                   G_POLY_OFFSET => G_POLY_OFFSET, G_PLANE_DIV => G_SETUP_STREAM,
+                   G_STRIPS => C_STRIPS)
       port map (
         clk_i     => core_clk_i,
         rst_i     => core_rst_i,
+        win_lo_i  => win_lo,
+        win_hi_i  => win_hi,
         frame_i   => frame_w,
         i_valid_i => fe_valid,
         i_entry_i => fe_entry,
@@ -1373,10 +1455,13 @@ begin
                  G_BLEND_FULL => G_BLEND_FULL, G_ZFUNC => G_ZFUNC, G_FOUR_LINES => G_FOUR_LINES,
                  G_COLOR_MASK => G_COLOR_MASK, G_LOGIC_OP => G_LOGIC_OP,
                  G_SCISSOR => G_SCISSOR, G_STENCIL => G_STENCIL, G_TEXTURE => G_TEXTURE or G_PATTERN,
-                 G_LATE_LIMIT => G_LATE_LIMIT, G_LINE_SKIP => G_LINE_SKIP, G_LANE_HAZ => G_LANE_HAZ)
+                 G_LATE_LIMIT => G_LATE_LIMIT, G_LINE_SKIP => G_LINE_SKIP, G_LANE_HAZ => G_LANE_HAZ,
+                 G_FAST_CLEAR => G_FAST_CLEAR, G_STRIPS => C_STRIPS)
     port map (
       limit_i      => walk_limit,
       skip_en_i    => line_skip,
+      late_skip_i  => late_skip,
+      lim_off_i    => wb_nolim,
       skip_o       => skip_w,
       skip_next_o  => skip_next,
       clk_i        => core_clk_i,
@@ -1389,6 +1474,12 @@ begin
       done_line_o  => done_line_w,
       done_bank_o  => done_bank_w,
       frame_o      => frame_w,
+      frame_keep_o => frame_keep,
+      strip_w_i    => unsigned(wb_strip_c(5 downto 0)),
+      line_clks_i  => wb_line,
+      late_o       => wb_late,
+      win_lo_o     => win_lo,
+      win_hi_o     => win_hi,
       n_valid_i    => wk_valid,
       n_entry_i    => wk_entry,
       n_rd_o       => wk_rd,
@@ -1397,6 +1488,7 @@ begin
       f_x0_o       => f_x0,
       f_x1_o       => f_x1,
       f_fmask_o    => f_fmask,
+      f_full_o     => f_full,
       f_color_o    => f_color,
       f_bank_o     => f_bank,
       f_flush_o    => f_flush,
@@ -1432,7 +1524,7 @@ begin
                  G_STENCIL => G_STENCIL, G_TEXTURE => G_TEXTURE, G_STENCIL_BITS => G_STENCIL_BITS,
                  G_LB_QREG => G_LB_QREG, G_LANE_HAZ => G_LANE_HAZ,
                  G_TEX_W_BITS => G_TEX_W_BITS, G_TEX_H_BITS => G_TEX_H_BITS, G_TEX_A4 => G_TEX_A4, G_PATTERN => G_PATTERN,
-                 G_SPLIT_COLOR => G_SPLIT_COLOR, G_COLOR_HOLD => G_COLOR_HOLD)
+                 G_SPLIT_COLOR => G_SPLIT_COLOR, G_COLOR_HOLD => G_COLOR_HOLD, G_FAST_CLEAR => G_FAST_CLEAR)
     port map (
       clk_i     => core_clk_i,
       rst_i     => core_rst_i,
@@ -1443,6 +1535,8 @@ begin
       s_x0_i    => f_x0,
       s_x1_i    => f_x1,
       s_fmask_i => f_fmask,
+      s_full_i  => f_full,
+      key_o     => u_key,
       s_color_i => f_color,
       s_z_i     => f_z,
       s_zw_i    => f_zw,
@@ -1532,10 +1626,10 @@ begin
   cdc_ev : entity work.cc_vector
     generic map (G_VEC_WIDTH => C_LINE_EVENT_W)
     port map (clkin_i => vid_clk_i, clkout_i => core_clk_i, vec_rdy_i => ev_p,
-              vec_i => ev_payload_p, vec_o => ev_vec_c, vec_val_o => ev_c);
+              vec_i => ev_payload_p, vec_o => ev_vec_c, vec_val_o => ev_c, src_ready_o => ev_ready_p);
 
   cdc_done : entity work.cc_vector
-    generic map (G_VEC_WIDTH => C_LINE_EVENT_W)
+    generic map (G_VEC_WIDTH => C_DONE_W)
     port map (clkin_i => core_clk_i, clkout_i => vid_clk_i, vec_rdy_i => done_c,
               vec_i => done_payload_c, vec_o => done_vec_p,
               vec_val_o => done_val_p, src_ready_o => done_ready_c);
@@ -1555,7 +1649,8 @@ begin
   lb : entity work.sgpu_line_buffer
     generic map (G_PPC => G_PPC, G_FILL_W => G_FILL_W, G_MAX_WIDTH => G_MAX_WIDTH, G_X_BITS => G_X_BITS,
                  G_SPLIT_COLOR => G_SPLIT_COLOR, G_FOUR_LINES => G_FOUR_LINES,
-                 G_PARITY_PORTS => G_COLOR_HOLD and not G_DIAGNOSTICS, G_F_REG => G_LB_QREG)
+                 G_PARITY_PORTS => G_COLOR_HOLD and not G_DIAGNOSTICS, G_F_REG => G_LB_QREG,
+                 G_PAIR => G_WRITE_BACK, G_FAST_CLEAR => G_FAST_CLEAR)
     port map (
       f_clk_i  => core_clk_i,
       f_en_i   => lb_f_en,
@@ -1570,11 +1665,21 @@ begin
       p_bank_i => lb_p_bank,
       p_x_i    => lb_p_x,
       p_q_o    => lb_p_q,
+      p_pair_i => lb_p_pair, p_pair_o => lb_p_pair_q,
       f_bank_hi_i => write_hi, p_bank_hi_i => pixel_hi,
       f_read_i => color_read_en, f_read_bank_i => color_read_bank,
       f_read_bank_hi_i => color_read_hi, f_read_word_i => color_read_word,
       pp_en_i => pp_en_c, pp_we_i => pp_we, pp_bank_i => pp_bank, pp_hi_i => pp_hi,
-      pp_word_i => pp_word, pp_data_i => pp_data, pp_rpar_i => pp_rpar);
+      pp_word_i => pp_word, pp_data_i => pp_data, pp_rpar_i => pp_rpar,
+      p_key_we_i => done_val_p, p_key_bank_i => lb_p_key_bank, p_key_i => lb_p_key);
+  -- the clear color of a line goes to the pixel side with its done event
+  key_g : if G_FAST_CLEAR generate
+    done_payload_c(C_DONE_W-1 downto C_LINE_EVENT_W) <= u_key when list_run = '1' else (others => '0');
+    lb_p_key <= done_vec_p(C_DONE_W-1 downto C_LINE_EVENT_W);
+  else generate
+    lb_p_key <= (others => '0');
+  end generate key_g;
+  lb_p_key_bank <= done_hi_p & done_vec_p(G_X_BITS);
   color_read_en <= color_read and list_run;
   -- the enables of the fill unit only while the list runs (as lb_f_en); with G_COLOR_HOLD there is
   -- no test fill (G_DIAGNOSTICS off), else the f_* port is used
@@ -1588,7 +1693,7 @@ begin
       G_PPC => G_PPC, G_X_BITS => G_X_BITS, G_DIAGNOSTICS => G_DIAGNOSTICS,
       G_H_ACTIVE => G_H_ACTIVE, G_H_FP => G_H_FP, G_H_SYNC => G_H_SYNC, G_H_BP => G_H_BP,
       G_V_ACTIVE => G_V_ACTIVE, G_V_FP => G_V_FP, G_V_SYNC => G_V_SYNC, G_V_BP => G_V_BP,
-      G_FOUR_LINES => G_FOUR_LINES)
+      G_FOUR_LINES => G_FOUR_LINES, G_WRITE_BACK => G_WRITE_BACK)
     port map (
       clk_i        => vid_clk_i,
       rst_i        => vid_rst_i,
@@ -1621,7 +1726,64 @@ begin
       frame_cnt_o  => frame_cnt_p,
       line_miss_o  => line_miss_p,
       crc_in_o     => crc_in_p,
-      crc_out_o    => crc_out_p);
+      crc_out_o    => crc_out_p,
+      wb_en_i      => wb_en,
+      wb_pend_i    => f_pending,                 -- (pending is also 1 while the unit or the sort makes the list)
+      wb_ack_i     => wb_ack,
+      wb_scan_i    => wb_scan,
+      ev_ready_i   => ev_ready_p,
+      wb_strip_i   => wb_strip,
+      wb_strip_o   => wb_strip_p,
+      lb_pair_o    => lb_p_pair,
+      wb_we_o      => wb_we_p,
+      wb_room_i    => wb_room_p,
+      wb_eof_o     => wb_eof_p,
+      wb_dir_o     => wb_dir_p);
+
+  -----------------------------------------------------------------------------
+  -- write-back of the pictures (G_WRITE_BACK)
+  -----------------------------------------------------------------------------
+  m_wb_axi_awlen   <= x"0F";
+  m_wb_axi_awsize  <= "011";
+  m_wb_axi_awburst <= "01";
+  m_wb_axi_awcache <= "0011";
+  m_wb_axi_awprot  <= "000";
+  m_wb_axi_wstrb   <= (others => '1');
+  m_wb_axi_bready  <= '1';
+  write_back_g : if G_WRITE_BACK generate
+  begin
+    wb_show  <= '1' when mode_c = C_MODE_OVERLAY and list_c = '1' else '0';
+    wb_en    <= wb_reg and wb_show when rising_edge(core_clk_i);
+    wb_nolim <= wb_stat(2) and not wb_stat(1);   -- the pictures come from the memory: no line has a deadline
+    write_back : entity work.sgpu_write_back
+      port map (
+        clk_i => core_clk_i, rst_i => core_rst_i, en_i => wb_en, show_i => wb_show,
+        base_i => wb_base, stat_o => wb_stat,
+        strip_i => wb_strip_p, strip_o => wb_strip_c, h_active_i => unsigned(st_vec_c(C_ST_HA+10 downto C_ST_HA)), v_active_i => unsigned(st_vec_c(C_ST_VA+10 downto C_ST_VA)),
+        vid_clk_i => vid_clk_i, vid_rst_i => vid_rst_i,
+        we_i => wb_we_p, data_i => lb_p_pair_q(55 downto 32) & lb_p_pair_q(23 downto 0), room_o => wb_room_p,
+        eof_i => wb_eof_p, dir_i => wb_dir_p, ack_o => wb_ack, scan_o => wb_scan,
+        m_awaddr_o => m_wb_axi_awaddr, m_awvalid_o => m_wb_axi_awvalid, m_awready_i => m_wb_axi_awready,
+        m_wdata_o => m_wb_axi_wdata, m_wlast_o => m_wb_axi_wlast, m_wvalid_o => m_wb_axi_wvalid,
+        m_wready_i => m_wb_axi_wready, m_bresp_i => m_wb_axi_bresp, m_bvalid_i => m_wb_axi_bvalid,
+        scan_araddr_i => scan_araddr_i, scan_arvalid_i => scan_arvalid_i, scan_arready_i => scan_arready_i,
+        scan_araddr_o => scan_araddr_o);
+  else generate
+    wb_show          <= '0';
+    wb_en            <= '0';
+    wb_nolim         <= '0';
+    wb_stat          <= (others => '0');
+    wb_ack           <= '0';
+    wb_scan          <= '0';
+    wb_strip_c       <= (others => '0');
+    wb_room_p        <= '0';
+    m_wb_axi_awaddr  <= (others => '0');
+    m_wb_axi_awvalid <= '0';
+    m_wb_axi_wdata   <= (others => '0');
+    m_wb_axi_wlast   <= '0';
+    m_wb_axi_wvalid  <= '0';
+    scan_araddr_o    <= scan_araddr_i;
+  end generate write_back_g;
 
   -- D3: texture upload from the AXI-Lite writes (as the HUD): 0x0B0 sets
   -- the word index, 0x0B4 writes 32 texels and increments the index

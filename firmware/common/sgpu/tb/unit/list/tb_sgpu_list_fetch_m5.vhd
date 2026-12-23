@@ -53,7 +53,8 @@ entity tb_sgpu_list_fetch_m5 is
     G_OUT_DIR : string  := ".";
     G_PTRI     : boolean := false;
     G_PACK_TRI : boolean := false;
-    G_RASTER   : boolean := false
+    G_RASTER   : boolean := false;
+    G_PACK_FLAT : boolean := false
     );
 end entity tb_sgpu_list_fetch_m5;
 
@@ -108,6 +109,11 @@ architecture sim of tb_sgpu_list_fetch_m5 is
         when 4 => op := C_OP_TRI;
         when others => op := C_OP_PTRI;
       end case;
+      if G_PACK_FLAT and kind = 5 then
+        op := C_OP_PFLAT;
+        fl(C_F_Z-16) := '1';
+        fl(C_F_G-16) := '0';
+      end if;
       rnd32(s1, s2, w);
       u := (others => '0');
       u(31 downto 24) := op;
@@ -119,6 +125,7 @@ architecture sim of tb_sgpu_list_fetch_m5 is
       end loop;
       p.u(p.n) := u;
       n := unit_count(u);
+      if op = C_OP_PFLAT then n := 2 + f_b2n(u(C_F_R) = '1'); end if;
       -- a bad entry: one unit after unit 0 is not C_OP_CONT (about 4 %)
       bad := 0;
       uniform(s1, s2, r);
@@ -136,7 +143,7 @@ architecture sim of tb_sgpu_list_fetch_m5 is
           rnd32(s1, s2, w);
           u(j*32+31 downto j*32) := w;
         end loop;
-        if k = 1 and op = C_OP_PTRI and fl(C_F_R - 16) = '1' then
+        if k = 1 and (op = C_OP_PTRI or op = C_OP_PFLAT) and fl(C_F_R - 16) = '1' then
           u(95 downto 64) := p.u(p.n)(95 downto 64);    -- the raster unit repeats the color (sgpu_list.h)
         end if;
         p.u(p.n + k) := u;
@@ -170,6 +177,13 @@ architecture sim of tb_sgpu_list_fetch_m5 is
       w(17 downto 0) := a;
       return w;
     end function s18;
+    -- Independent integer oracle: nearest representative, tie goes down.
+    function near(a : std_logic_vector(15 downto 0); lo : std_logic_vector(9 downto 0)) return std_logic_vector is
+      constant x : integer := to_integer(signed(a));
+      constant y : integer := to_integer(unsigned(lo));
+    begin
+      return std_logic_vector(to_signed(x + ((y - x + 512) mod 1024) - 512, 32));
+    end function;
   begin
     if u(0)(C_F_R) = '1' then
       r := u(1);
@@ -191,6 +205,16 @@ architecture sim of tb_sgpu_list_fetch_m5 is
     e(256+95 downto 256+64)  := s18(v(81 downto 64));
     e(256+127 downto 256+96) := s18(v(113 downto 96));
     d(256+127 downto 256+32) := (others => '1');         -- word 0 has no function in a TRI
+    if u(0)(31 downto 24) = C_OP_PFLAT then
+      e(47 downto 32) := x"0000";
+      e(191 downto 160) := std_logic_vector(resize(signed(u(0)(47 downto 32)),32));
+      e(223 downto 192) := std_logic_vector(resize(signed(u(0)(111 downto 96)),32));
+      e(255 downto 224) := near(u(0)(47 downto 32),u(0)(121 downto 112));
+      e(319 downto 288) := near(u(0)(111 downto 96),v(3 downto 0) & u(0)(127 downto 122));
+      e(351 downto 320) := near(u(0)(47 downto 32),v(13 downto 4));
+      e(383 downto 352) := near(u(0)(111 downto 96),v(23 downto 14));
+      l := v;
+    end if;
     if u(0)(C_F_Z) = '1' then
       si := f_slot_z(true) * 128;
       e(si+127 downto si) := l(127 downto 32) & x"FF" & r(55 downto 32);
@@ -265,10 +289,11 @@ architecture sim of tb_sgpu_list_fetch_m5 is
         exit;
       end if;
       n := unit_count(u0);
+      if op = C_OP_PFLAT and G_PACK_FLAT then n := 2 + f_b2n(u0(C_F_R) = '1'); end if;
       if op = C_OP_PTRI and not G_PACK_TRI then
         n := 1;                                         -- an unknown entry
       end if;
-      tri := op = C_OP_TRI or (op = C_OP_PTRI and G_PACK_TRI);
+      tri := op = C_OP_TRI or (op = C_OP_PTRI and G_PACK_TRI) or (op = C_OP_PFLAT and G_PACK_FLAT);
       bad := false;
       k := 1;
       while k < n loop
@@ -290,7 +315,7 @@ architecture sim of tb_sgpu_list_fetch_m5 is
         e(23 downto 16) := u0(23 downto 16) and fm;
         x(c).d := (others => '0');
         x(c).d(127 downto 0) := (others => '1');
-        if op = C_OP_PTRI and G_PACK_TRI then
+        if (op = C_OP_PTRI and G_PACK_TRI) or (op = C_OP_PFLAT and G_PACK_FLAT) then
           for j in 0 to n-1 loop
             u4(j) := unit_at(i + j);
           end loop;
@@ -301,7 +326,7 @@ architecture sim of tb_sgpu_list_fetch_m5 is
           x(c).d := pd;
         end if;
         for j in 1 to n-1 loop
-          exit when op = C_OP_PTRI;
+          exit when op = C_OP_PTRI or op = C_OP_PFLAT;
           si := f_unit_slot(u0, j, hw, zb, gr);
           if si >= 1 then
             uk := unit_at(i + j);
@@ -391,7 +416,8 @@ begin
       generic map (G_ADDR_W => 32, G_DATA_W => 64, G_BURST => 16, G_MAX_OUT => 4, G_DEPTH => 64,
                    G_HW_SETUP => C_HW, G_ZBUFFER => C_ZB, G_GOURAUD => C_GR,
                    G_BLEND_FULL => G_RASTER, G_ZFUNC => G_RASTER, G_COLOR_MASK => G_RASTER, G_LOGIC_OP => G_RASTER,
-                   G_STENCIL => G_RASTER, G_POLY_OFFSET => G_RASTER, G_PACK_TRI => G_PACK_TRI)
+                   G_STENCIL => G_RASTER, G_POLY_OFFSET => G_RASTER, G_PACK_TRI => G_PACK_TRI,
+                   G_PACK_FLAT => G_PACK_FLAT)
       port map (
         clk_i => clk, rst_i => rst,
         list_next_i => list_next, commit_i => commit, list_max_i => list_max,

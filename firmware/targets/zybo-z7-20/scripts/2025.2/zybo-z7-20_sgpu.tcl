@@ -40,6 +40,9 @@ set dgl_repo   [file join $root_dir _Checkouts vivado-library]
 set sgpu_dir   [file join $root_dir firmware common sgpu]
 set pix_hz     148500000
 source [file join $script_dir sgpu_config.tcl]
+# G_WRITE_BACK: the frame buffer read (HP0) goes through the SGPU, which writes its pictures through the write
+# channels of the same port
+set write_back [expr {[dict exists $sgpu_config G_WRITE_BACK] && [dict get $sgpu_config G_WRITE_BACK]}]
 if { ![file isdirectory [file join $dgl_repo ip rgb2dvi]] } {
   error "Digilent vivado-library not found: $dgl_repo (FLOW=vivado make setup)"
 }
@@ -149,6 +152,8 @@ foreach {pc hp} {hdmi_tx_pc 0} {
   set_property -dict [list CONFIG.SI_PROTOCOL {AXI4} CONFIG.MI_PROTOCOL {AXI3}] [get_bd_cells $pc]
   connect_bd_net $vclk [get_bd_pins $pc/aclk]
   connect_bd_net $vrst [get_bd_pins $pc/aresetn]
+  # (with G_WRITE_BACK the frame buffer read on HP0 goes through the SGPU, see below)
+  if {$write_back && $hp == 0} { continue }
   connect_bd_intf_net [get_bd_intf_pins $pc/M_AXI] [get_bd_intf_pins processing_system7_0/S_AXI_HP${hp}]
 }
 
@@ -183,6 +188,10 @@ set_property CONFIG.G_HDMI_IN false $sgpu
 foreach {generic value} $sgpu_config {
   set_property CONFIG.$generic $value $sgpu
   puts "SGPU: $generic $value"
+}
+if {$write_back} {
+  connect_bd_intf_net [get_bd_intf_pins hdmi_tx_pc/M_AXI] [get_bd_intf_pins sgpu/s_scan_axi]
+  connect_bd_intf_net [get_bd_intf_pins sgpu/m_scan_axi] [get_bd_intf_pins processing_system7_0/S_AXI_HP0]
 }
 connect_bd_net $vclk [get_bd_pins sgpu/core_clk]
 connect_bd_net $vrst [get_bd_pins sgpu/core_rstn]
@@ -261,7 +270,15 @@ foreach {off rng seg} {
   assign_bd_address -offset $off -range $rng -target_address_space $ps_space \
     [get_bd_addr_segs -of_objects [get_bd_intf_pins $seg]] -force
 }
+if {$write_back} {
+  assign_bd_address -offset 0x00000000 -range 0x40000000 \
+    -target_address_space [get_bd_addr_spaces hdmi_tx/frmbuf_rd/Data_m_axi_mm_video] \
+    [get_bd_addr_segs -of_objects [get_bd_intf_pins sgpu/s_scan_axi]] -force
+  assign_bd_address -offset 0x00000000 -range 0x40000000 -target_address_space [get_bd_addr_spaces sgpu/m_scan_axi] \
+    [get_bd_addr_segs processing_system7_0/S_AXI_HP0/HP0_DDR_LOWOCM] -force
+}
 foreach {space hp} {hdmi_tx/frmbuf_rd/Data_m_axi_mm_video 0 sgpu/m_sort_axi 3 sgpu/m_xf_axi 2} {
+  if {$write_back && [string match hdmi_tx* $space]} { continue }
   assign_bd_address -offset 0x00000000 -range 0x40000000 -target_address_space [get_bd_addr_spaces $space] \
     [get_bd_addr_segs processing_system7_0/S_AXI_HP${hp}/HP${hp}_DDR_LOWOCM] -force
 }

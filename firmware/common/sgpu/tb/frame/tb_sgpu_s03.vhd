@@ -98,6 +98,8 @@ entity tb_sgpu_s03 is
     G_TEX_A4 : boolean := false;       -- 4 bits per texel (2048 words)
     G_PACK_TRI : boolean := false;     -- lists with packed triangles (sgpu_sort_gen -p); also G_HW_SORT, G_HW_INDEX
     G_LANE_HAZ : boolean := false;     -- sgpu_core G_LANE_HAZ
+    G_FAST_CLEAR : boolean := false;   -- sgpu_core G_FAST_CLEAR
+    G_ABORT_A : boolean := false;      -- the lines of list A do not fit (their pixels must be correct)
     G_POLY_OFFSET : boolean := false;  -- sgpu_core G_POLY_OFFSET (lists of the board scene features need it)
     G_PATTERN : boolean := false;      -- D2: procedural patterns (mode word in G plane 2)
     G_TEX : string := "tex.hex";
@@ -105,7 +107,8 @@ entity tb_sgpu_s03 is
     -- through 0x290 .. 0x298 before the commit of each list
     G_STENCIL_BITS : positive := 1;
     G_STAB_A : string := "stab_a.hex";
-    G_STAB_B : string := "stab_b.hex"
+    G_STAB_B : string := "stab_b.hex";
+    G_PACK_FLAT : boolean := false
     );
 end entity tb_sgpu_s03;
 
@@ -259,10 +262,10 @@ begin
       G_Z_FORWARD_2 => G_Z_FORWARD_2, G_ZFUNC => G_ZFUNC,
       G_COLOR_MASK => G_COLOR_MASK,
       G_LOGIC_OP => G_LOGIC_OP, G_SCISSOR => G_SCISSOR, G_STENCIL => G_STENCIL,
-      G_PACK_TRI => G_PACK_TRI, G_HW_SORT => G_PACK_TRI, G_HW_INDEX => G_PACK_TRI,
+      G_PACK_TRI => G_PACK_TRI, G_PACK_FLAT => G_PACK_FLAT, G_HW_SORT => G_PACK_TRI, G_HW_INDEX => G_PACK_TRI,
       G_TEXTURE => G_TEXTURE, G_TEX_A4 => G_TEX_A4, G_PATTERN => G_PATTERN, G_STENCIL_BITS => G_STENCIL_BITS,
       G_SPLIT_COLOR => G_SPLIT_COLOR, G_FOUR_LINES => G_FOUR_LINES, G_COLOR_HOLD => G_COLOR_HOLD,
-      G_SETUP_FAST => G_SETUP_FAST, G_SETUP_STREAM => G_SETUP_STREAM, G_LANE_HAZ => G_LANE_HAZ,
+      G_SETUP_FAST => G_SETUP_FAST, G_SETUP_STREAM => G_SETUP_STREAM, G_LANE_HAZ => G_LANE_HAZ, G_FAST_CLEAR => G_FAST_CLEAR,
                  G_POLY_OFFSET => G_POLY_OFFSET)
     port map (
       core_clk_i => core_clk, core_rst_i => core_rst,
@@ -716,7 +719,7 @@ begin
     assert d = miss0 report "LINE_MISS increments with list A" severity failure;
     counters("list A");
     axr(16#02C#, d);
-    assert unsigned(d) = 0 report "FILL_ABORT " & to_hstring(d) severity failure;
+    assert (unsigned(d) /= 0) = G_ABORT_A report "FILL_ABORT " & to_hstring(d) severity failure;
     axr(16#07C#, d);
     assert (unsigned(d) /= 0) = G_UNSUP_A report "LIST_UNSUP after list A " & to_hstring(d) severity failure;
     axr(16#080#, d);

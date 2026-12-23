@@ -60,6 +60,16 @@
 --   ACC, AMB and the specular adds do not use them. dk, dpos, dneg, svm and
 --   spend have two contexts (ax: the vertex of the issue, bx: the vertex of
 --   the state machine); abusy: the context is in use, adok: its dk are there.
+--   The sums and the end values of consecutive vertices overlap too: the products
+--   are collected in acc and go to a second register set, the sum of the light
+--   terms to shl and the sum of the specular terms to shs (sn_l, sn_s: markers
+--   that run beside the lanes). acc is 0 after that, the ambient term is added
+--   when shl is read. The state machine has only the states of the issue
+--   (AMB, ACC, SPEC_ADD); sh_busy stops the last light of a vertex until the
+--   vertex before leaves shl. The process of the end value (sh_v, f_c) reads one
+--   channel in each clock: (shl + amb) cv 257 (CMAT, else x 65536) + shs + em in
+--   the pipeline of cmul. The end stage takes its vertex values from small RAMs
+--   (ev_*, 8 vertices), addressed by the context f_x of the channel.
 --   Area: the lights of the object (ll, ld), the light strengths d_k and the
 --   end stage use one value in each clock (LUTRAM and serial paths), not one
 --   copy for each light or channel.
@@ -140,7 +150,7 @@ architecture rtl of sgpu_xf_light is
   type st_t is (S_IDLE, S_DOT, S_DOTW, S_FULLW, S_DK, S_ACC, S_AMB, S_ACCW, S_CM, S_CMW,
                 S_SPEC_SEL, S_SPEC_DOT, S_SPEC_DOTW, S_SPEC_NEG, S_SPEC_Q, S_SPEC_POW, S_SPEC_WAIT,
                 S_SPEC_ADD, S_SPEC_ADDW,
-                S_F1, S_FW);
+                S_F1, S_FW, S_END);
   signal st : st_t := S_IDLE;
   attribute fsm_encoding : string;
   attribute fsm_encoding of st : signal is "one_hot";   -- timing: 1 LUT for a state decode
@@ -219,10 +229,10 @@ architecture rtl of sgpu_xf_light is
   signal f_n   : natural range 0 to 6 := 3;                 -- channels
   signal f_v   : std_logic_vector(0 to 7) := (others => '0');
   -- G_FOG: the fog factors (FIFO of 4), the flag of the vertex, the fog stages
-  type fq_t is array (0 to 3) of unsigned(8 downto 0);
+  type fq_t is array (0 to 7) of unsigned(8 downto 0);
   signal fq     : fq_t := (others => (others => '0'));
-  signal fq_wp, fq_rp : unsigned(1 downto 0) := (others => '0');
-  signal fq_n   : natural range 0 to 4 := 0;
+  signal fq_wp, fq_rp : unsigned(2 downto 0) := (others => '0');
+  signal fq_n   : natural range 0 to 8 := 0;
   signal fog_r  : std_logic := '0';
   signal f_ok   : boolean;
   -- the values of the vertex in the end stage (e_*): with G_LTAIL registers (t_*, from the first channel on)
@@ -274,6 +284,35 @@ architecture rtl of sgpu_xf_light is
   signal cr_tag : std_logic_vector(2 downto 0);
   signal cr_p  : signed(55 downto 0);
 
+  -- G_LAHEAD: overlap of the sums and of the end stage (see the description)
+  signal sn_l, sn_s : std_logic_vector(1 to G_LAT+2) := (others => '0');   -- the last product of a sum: issue + n clocks
+  signal shl, shs : acc_arr := (others => (others => '0'));
+  signal sh_v     : std_logic := '0';       -- shl, shs have the sums of vertex fx
+  signal sh_busy  : std_logic := '0';       -- a vertex is between its last issue and its first channel
+  subtype x_t is unsigned(2 downto 0);      -- number of a vertex mod 8
+  type x_arr is array (0 to 7) of x_t;
+  signal ix, fx   : x_t := (others => '0'); -- the next vertex of the state machine, the vertex of shl
+  signal f_x      : x_arr := (others => (others => '0'));
+  type ev8_t is array (0 to 7) of std_logic_vector(7 downto 0);
+  type ev9_t is array (0 to 7) of unsigned(8 downto 0);
+  type ev32_t is array (0 to 7) of std_logic_vector(31 downto 0);
+  signal ev_cv, ev_cv2 : ev32_t := (others => (others => '0'));   -- two read ports
+  signal ev_fs    : ev8_t := (others => (others => '0'));
+  signal ev_ff    : ev9_t := (others => (others => '0'));         -- fog factor
+  signal ev_en, ev_fog, ev_two : std_logic_vector(0 to 7) := (others => '0');
+  signal ev_n     : natural range 0 to 8 := 0;                    -- vertices from the start to the end
+  signal fs255    : std_logic_vector(0 to 2) := (others => '0');
+  signal fp_ok    : std_logic;              -- a channel of shl is read
+  signal e1_v     : std_logic := '0';
+  signal e1_tag   : std_logic_vector(5 downto 0) := (others => '0');
+  signal e1_a     : signed(38 downto 0) := (others => '0');
+  signal e1_b     : signed(17 downto 0) := (others => '0');
+  type s1_arr is array (0 to G_LAT) of unsigned(39 downto 0);
+  signal e1_s     : s1_arr := (others => (others => '0'));        -- shs + em, beside the multiplier
+  signal e4_v     : std_logic := '0';
+  signal e4_tag   : std_logic_vector(5 downto 0) := (others => '0');
+  signal e4_p     : signed(56 downto 0) := (others => '0');
+
   signal done  : std_logic := '0';
   signal front, back : std_logic_vector(23 downto 0) := (others => '0');
 
@@ -290,8 +329,9 @@ architecture rtl of sgpu_xf_light is
   signal q1_d  : signed(33 downto 0) := (others => '0');
   signal q2_q  : unsigned(16 downto 0) := (others => '0');
   signal svm   : svm_arr := (others => (others => '0'));
-  type spend_t is array (0 to NX-1) of natural range 0 to 15;
-  signal spend : spend_t := (others => 0);
+  -- one bit for each light and context (timing round 2026-12-22: before a counter, dpos and dneg went through the select
+  -- of light hk and two adders)
+  signal spend : std_logic_vector(0 to 8*NX-1) := (others => '0');
   -- G_LAHEAD
   signal a_v, a_go, a_h : std_logic := '0';          -- the issue works; it has the lanes; n H
   signal a_k   : natural range 0 to 7 := 0;
@@ -397,7 +437,7 @@ begin
   end generate full_g;
   queue_g : if G_LQUEUE generate
     go      <= '1' when vq_n /= 0 else '0';
-    ready_o <= '1' when vq_n < 2 and full_busy = '0' else '0';
+    ready_o <= '1' when vq_n < 3 and full_busy = '0' else '0';
     i_n     <= vq(to_integer(vq_rp))(47 downto 0);
     i_cv    <= vq(to_integer(vq_rp))(79 downto 48);
     i_en    <= vq(to_integer(vq_rp))(80);
@@ -408,7 +448,7 @@ begin
       if rising_edge(clk_i) then
         n := vq_n;
         if start_i = '1' then
-          assert vq_n < 3 report "sgpu_xf_light: start without ready_o" severity failure;
+          assert vq_n < 4 report "sgpu_xf_light: start without ready_o" severity failure;
           vq(to_integer(vq_wp)) <= fog_i & en_i & cv_i & n_i;
           vq_wp <= vq_wp + 1;
           n     := n + 1;
@@ -545,10 +585,22 @@ begin
                 v_o => r_v(l), tag_o => r_tag(l), p_o => r_p(l));
   end generate lane_g;
 
-  cmul : entity work.sgpu_xf_mul
-    generic map (G_A => 39, G_B => 17, G_TAG => 3, G_LAT => G_LAT)
-    port map (clk_i => clk_i, v_i => cm_v, tag_i => cm_tag, a_i => cm_a, b_i => cm_b,
-              v_o => cr_v, tag_o => cr_tag, p_o => cr_p);
+  cmul_g : if not G_LAHEAD generate
+    cmul : entity work.sgpu_xf_mul
+      generic map (G_A => 39, G_B => 17, G_TAG => 3, G_LAT => G_LAT)
+      port map (clk_i => clk_i, v_i => cm_v, tag_i => cm_tag, a_i => cm_a, b_i => cm_b,
+                v_o => cr_v, tag_o => cr_tag, p_o => cr_p);
+  else generate
+    cmul : entity work.sgpu_xf_mul
+      generic map (G_A => 39, G_B => 18, G_TAG => 6, G_LAT => G_LAT)
+      port map (clk_i => clk_i, v_i => e1_v, tag_i => e1_tag, a_i => e1_a, b_i => e1_b,
+                v_o => e4_v, tag_o => e4_tag, p_o => e4_p);
+    cr_v   <= '0';
+    cr_tag <= (others => '0');
+    cr_p   <= (others => '0');
+  end generate cmul_g;
+  -- the first channel waits for the fog factor of the vertex
+  fp_ok <= '1' when sh_v = '1' and (f_c /= 0 or not G_FOG or ev_fog(to_integer(fx)) = '0' or fq_n /= 0) else '0';
 
   proc : process(clk_i)
     variable nl, ns : natural;
@@ -557,7 +609,12 @@ begin
     variable cvc : unsigned(7 downto 0);
     variable fv  : signed(18 downto 0);
     variable a37 : unsigned(55 downto 0);
-    variable spn : spend_t;
+    variable spn : std_logic_vector(0 to 8*NX-1);
+    variable acn : acc_arr;
+    variable e_l, e_s : std_logic;         -- G_LAHEAD: the issue of the last product of a sum
+    variable vn  : natural range 0 to 8;
+    variable fsv : unsigned(7 downto 0);
+    variable cb  : unsigned(7 downto 0);
   begin
     if rising_edge(clk_i) then
       nl := f_nl(obj_i);
@@ -565,6 +622,9 @@ begin
       m_v  <= '0';
       cm_v <= '0';
       done <= '0';
+      e_l  := '0';
+      e_s  := '0';
+      vn   := ev_n;
       if full_done = '1' then
         full_have <= '1';
       end if;
@@ -596,7 +656,38 @@ begin
       cm_a   <= signed(resize(acc_q, 39));
 
       -- collect the products of the lanes (all lanes of a clock have the same tag)
-      if rv0 = '1' then
+      if G_LAHEAD then
+        acn := acc;
+        if sn_l(G_LAT+2) = '1' or sn_s(G_LAT+2) = '1' then
+          acn := (others => (others => '0'));
+        end if;
+        for ch in 0 to 5 loop
+          -- LN = 3: the lane is the channel mod 3
+          for l in 0 to LN-1 loop
+            if rv0 = '1' and r_tag(0)(TB_DOT) = '0' and to_integer(unsigned(r_tag(0)(1 downto 0))) + l = ch mod 3
+              and (r_tag(0)(TB_BOTH) = '1' or (r_tag(0)(5) = '1') = (ch >= 3)) then
+              acn(ch) := acn(ch) + unsigned(r_p(l)(31 downto 0));
+            end if;
+          end loop;
+        end loop;
+        for ch in 0 to 5 loop              -- at most 16 products of 32 bits
+          acn(ch)(37 downto 36) := "00";
+        end loop;
+        acc <= acn;
+        if sn_l(G_LAT+2) = '1' then
+          shl <= acc;
+        end if;
+        if sn_s(G_LAT+2) = '1' then
+          shs <= acc;
+          if sn_l(G_LAT+2) = '1' then
+            shs <= (others => (others => '0'));
+          end if;
+          for ch in 0 to 5 loop            -- 8 products of 31 bits
+            shs(ch)(37 downto 34) <= "0000";
+          end loop;
+          sh_v <= '1';
+        end if;
+      elsif rv0 = '1' then
         kk := to_integer(unsigned(r_tag(0)(4 downto 2)));
         ss := 0;
         if r_tag(0)(5) = '1' then
@@ -684,16 +775,19 @@ begin
 
       spn := spend;
       -- G_LFAST: the specular term of a directional light (as S_SPEC_SEL .. S_SPEC_WAIT): the side of n L (its
-      -- dpos, dneg are written one clock before hv), q, the request (q2_v), the result (svm); spend counts the
+      -- dpos, dneg are written one clock before hv), q, the request (q2_v), the result (svm); spend has the
       -- n H in work
       if G_LFAST and G_LIGHT_SPEC then
         q1_v <= '0';
         if hv = '1' then
           if dpos(hk) = '1' or (ns = 2 and dneg(hk) = '1') then
             q1_v <= '1';
-          else
-            spn(hk / 8) := spn(hk / 8) - 1;   -- no specular term on this side
           end if;
+          for i in spn'range loop
+            if hk = i and dpos(i) = '0' and (ns /= 2 or dneg(i) = '0') then
+              spn(i) := '0';                 -- no specular term on this side
+            end if;
+          end loop;
         end if;
         q1_k <= hk;
         if dneg(hk) = '1' then
@@ -713,15 +807,15 @@ begin
         if spec_done = '1' and ptag_o(2 + NX) = '1' then
           kk := to_integer(unsigned(ptag_o(1 + NX downto 0)));
           svm(kk) <= spec_value;
-          spn(kk / 8) := spn(kk / 8) - 1;
+          spn(kk) := '0';
         end if;
         if G_LAHEAD then
           -- counted with the issue of n L: n H can wait for the lanes until dk is written (adok)
           if a_go = '1' and a_h = '0' and a_i + LN >= 3 and spec_on = '1' and obj_i.spec_mask(a_k) = '1' then
-            spn(ax mod NX) := spn(ax mod NX) + 1;
+            spn(8 * (ax mod NX) + a_k) := '1';
           end if;
         elsif st = S_DOT and hph = '1' and i_c + LN >= 3 then
-          spn(0) := spn(0) + 1;
+          spn(k_c) := '1';
         end if;
         spend <= spn;
       end if;
@@ -804,20 +898,44 @@ begin
             end if;
             spec_ph   <= '0';
             hph       <= '0';
-            for s in 0 to 1 loop
-              for ch in 0 to 2 loop
-                acc(3*s + ch) <= shift_left(resize(obj_i.amb(ch), 38), 14);
+            if not G_LAHEAD then
+              for s in 0 to 1 loop
+                for ch in 0 to 2 loop
+                  acc(3*s + ch) <= shift_left(resize(obj_i.amb(ch), 38), 14);
+                end loop;
               end loop;
-            end loop;
+            end if;
             k_c <= 0;
             i_c <= 0;
             s_c <= 0;
-            f_c <= 0;
+            if G_LAHEAD then
+              if G_VALPHA and obj_i.valpha = '1' then
+                fsv := f_xf_fs(obj_i.fsm, f_xf_vertex_alpha(obj_i, i_en, unsigned(i_cv(31 downto 24))));
+              else
+                fsv := f_xf_fs(obj_i.fsm, obj_i.alpha);
+              end if;
+              ev_cv(to_integer(ix))  <= i_cv;
+              ev_cv2(to_integer(ix)) <= i_cv;
+              ev_fs(to_integer(ix))  <= std_logic_vector(fsv);
+              ev_en(to_integer(ix))  <= i_en;
+              ev_fog(to_integer(ix)) <= i_fog;
+              ev_two(to_integer(ix)) <= '0';
+              if i_en = '1' and ns = 2 then
+                ev_two(to_integer(ix)) <= '1';
+              end if;
+              ix <= ix + 1;
+              vn := vn + 1;
+              assert ev_n < 8 or f_end report "sgpu_xf_light: too many vertices" severity failure;
+            else
+              f_c <= 0;
+            end if;
             f_n <= 3;
             if i_en = '1' and ns = 2 then
               f_n <= 6;
             end if;
-            if i_en = '0' then
+            if G_LAHEAD and (i_en = '0' or nl = 0) then
+              st <= S_END;
+            elsif i_en = '0' then
               st <= S_F1;
             elsif nl = 0 then
               st <= S_DK;
@@ -929,14 +1047,31 @@ begin
               m_tag(5) <= '1';
             end if;
           end if;
-          if G_LFAST then
+          if G_LAHEAD and sh_busy = '1' and k_c + 1 >= nl and i_c + LN >= 3 then
+            m_v <= '0';                    -- the vertex before is not in the end stage: shl is in use
+          elsif G_LFAST then
             if i_c + LN >= 3 then
               i_c <= 0;
               if k_c + 1 >= nl then
                 k_c    <= 0;
                 wait_c <= 0;
                 st     <= S_ACCW;
-                if G_LQUEUE then
+                if G_LAHEAD then
+                  e_l := '1';
+                  if spec_on = '1' then
+                    st      <= S_SPEC_SEL;
+                    spec_ph <= '1';
+                    if spend(8*bx to 8*bx+7) = x"00" then  -- as S_SPEC_SEL
+                      st  <= S_SPEC_ADD;
+                      k_c <= f_from(spc_m, 0);
+                    end if;
+                  else
+                    e_s := '1';
+                    st  <= S_IDLE;
+                    abusy(bx) <= '0';
+                    adok(bx)  <= '0';
+                  end if;
+                elsif G_LQUEUE then
                   if spec_on = '1' and obj_i.flags(C_XF_CMAT) = '0' then
                     st      <= S_SPEC_SEL;
                     spec_ph <= '1';
@@ -1091,7 +1226,7 @@ begin
           wait_c   <= 0;
           spec_sum <= (others => '0');
           if G_LFAST then                  -- all specular values of the directional lights are in svm
-            if spend(bx mod NX) = 0 then
+            if spend(8*(bx mod NX) to 8*(bx mod NX)+7) = x"00" then
               st <= S_SPEC_ADD;
               if G_LQUEUE then
                 k_c <= f_from(spc_m, 0);
@@ -1179,6 +1314,12 @@ begin
               if (not G_LQUEUE and k_c + 1 >= nl) or (G_LQUEUE and not f_more(spc_m, k_c)) then
                 k_c <= 0;
                 st  <= S_SPEC_ADDW;
+                if G_LAHEAD then
+                  e_s := '1';
+                  st  <= S_IDLE;
+                  abusy(bx) <= '0';
+                  adok(bx)  <= '0';
+                end if;
               elsif G_LQUEUE then
                 k_c <= f_from(spc_m, k_c + 1);
               else
@@ -1231,9 +1372,45 @@ begin
             done <= '1';
             st   <= S_IDLE;
           end if;
+
+        when S_END =>                      -- G_LAHEAD: a vertex without a product (no light)
+          if sh_busy = '0' then
+            e_l := '1';
+            e_s := '1';
+            st  <= S_IDLE;
+            abusy(bx) <= '0';
+            adok(bx)  <= '0';
+          end if;
       end case;
 
-      if G_LTAIL then
+      if G_LAHEAD then
+        sn_l <= e_l & sn_l(1 to G_LAT+1);
+        sn_s <= e_s & sn_s(1 to G_LAT+1);
+        -- shl is free for the next vertex: its sum comes G_LAT + 2 clocks or more after the first channel was read
+        -- (6 channels, the last one is read in the clock of the write)
+        if e_s = '1' then
+          sh_busy <= '1';
+        elsif fp_ok = '1' and f_c = 0 then
+          sh_busy <= '0';
+        end if;
+        if fp_ok = '1' then
+          if f_c = 0 and G_FOG and ev_fog(to_integer(fx)) = '1' then
+            ev_ff(to_integer(fx)) <= fq(to_integer(fq_rp));
+          end if;
+          if f_c = 5 or (f_c = 2 and ev_two(to_integer(fx)) = '0') then
+            f_c  <= 0;
+            sh_v <= '0';
+            fx   <= fx + 1;
+          else
+            f_c <= f_c + 1;
+          end if;
+        end if;
+        if f_end then
+          done <= '1';
+          vn   := vn - 1;
+        end if;
+        ev_n <= vn;
+      elsif G_LTAIL then
         if f_end then
           done   <= '1';
           t_busy <= '0';
@@ -1254,7 +1431,8 @@ begin
           fq(to_integer(fq_wp)) <= fog_f_i;
           fq_wp <= fq_wp + 1;
         end if;
-        if (G_LTAIL or st = S_FW) and f_end and e_fog = '1' then
+        if (G_LAHEAD and fp_ok = '1' and f_c = 0 and ev_fog(to_integer(fx)) = '1')
+          or (not G_LAHEAD and (G_LTAIL or st = S_FW) and f_end and e_fog = '1') then
           fq_rp <= fq_rp + 1;
           if fog_we_i = '0' then
             fq_n <= fq_n - 1;
@@ -1269,6 +1447,33 @@ begin
       f_v(1 to 7) <= f_v(0 to 6);
       f_j(1 to 7) <= f_j(0 to 6);
       v1 <= shift_left(resize(obj_i.em(f_c mod 3), 40), 14) + resize(acc_q, 40);
+      if G_LAHEAD then
+        e1_v   <= fp_ok;
+        e1_tag <= std_logic_vector(fx) & std_logic_vector(to_unsigned(f_c, 3));
+        e1_a   <= signed(resize(shl(f_c), 39)) + signed(shift_left(resize(obj_i.amb(f_c mod 3), 39), 14));
+        cb     := unsigned(ev_cv(to_integer(fx))(8*(f_c mod 3)+7 downto 8*(f_c mod 3)));
+        e1_b   <= to_signed(65536, 18);    -- x 65536, then >> 16: no change
+        if obj_i.flags(C_XF_CMAT) = '1' then
+          e1_b <= signed(resize(cb & cb, 18));
+        end if;
+        e1_s(0) <= shift_left(resize(obj_i.em(f_c mod 3), 40), 14) + resize(shs(f_c), 40);
+        e1_s(1 to G_LAT) <= e1_s(0 to G_LAT-1);
+        -- (p + 2^15) >> 16, plus the specular and the emission term
+        a37 := unsigned(e4_p(55 downto 0)) + (e1_s(G_LAT) & x"8000");
+        v1  <= a37(55 downto 16);
+        f_v(0) <= '0';
+        if drain = 0 then                  -- not the channels from before a reset
+          f_v(0) <= e4_v;
+        end if;
+        f_j(0) <= to_integer(unsigned(e4_tag(2 downto 0))) mod 6;
+        f_x(0) <= unsigned(e4_tag(5 downto 3));
+        f_x(1 to 7) <= f_x(0 to 6);
+        fs255(0) <= '0';
+        if e_fs = 255 then                 -- beside pm, c5
+          fs255(0) <= '1';
+        end if;
+        fs255(1) <= fs255(0);
+      end if;
       v2 <= shift_left(resize(v1, 48), 8) - v1 + to_unsigned(2**27, 48);
       if e_en = '0' then
         c3 <= unsigned(e_cv(8*(f_j(1) mod 3)+7 downto 8*(f_j(1) mod 3)));
@@ -1283,6 +1488,9 @@ begin
       x0_fc <= unsigned(obj_i.fog_c(8*(f_j(2) mod 3)+7 downto 8*(f_j(2) mod 3)));
       x0_d  <= signed(resize(c3, 10)) - signed(resize(unsigned(obj_i.fog_c(8*(f_j(2) mod 3)+7 downto 8*(f_j(2) mod 3))), 10));
       x0_f  <= fq(to_integer(fq_rp));
+      if G_LAHEAD then
+        x0_f <= ev_ff(to_integer(f_x(2)));
+      end if;
       x1_c  <= x0_c;
       x1_fc <= x0_fc;
       x1_m  <= resize(signed('0' & x0_f) * x0_d, 19);
@@ -1304,7 +1512,7 @@ begin
       pm <= shift_left(resize(ph, 16), 4) + resize(pl, 16);
       c5 <= c4;
       cvc := f_div255(pm);
-      if e_fs = 255 then
+      if (not G_LAHEAD and e_fs = 255) or (G_LAHEAD and fs255(1) = '1') then
         cvc := c5;
       end if;
       if f_v(FL) = '1' then
@@ -1344,11 +1552,23 @@ begin
         hv    <= '0';
         q1_v  <= '0';
         q2_v  <= '0';
-        spend <= (others => 0);
+        spend <= (others => '0');
         if G_LAHEAD then                   -- a dk on its way must not set adok after the reset
           da_v <= '0';
           db_v <= '0';
           dm_v <= '0';
+        end if;
+        if G_LAHEAD then
+          acc  <= (others => (others => '0'));
+          sn_l <= (others => '0');
+          sn_s <= (others => '0');
+          sh_v <= '0';
+          sh_busy <= '0';
+          e1_v <= '0';
+          f_c  <= 0;
+          ix   <= (others => '0');
+          fx   <= (others => '0');
+          ev_n <= 0;
         end if;
         a_v   <= '0';
         ax    <= 1;
@@ -1362,7 +1582,13 @@ begin
   -- the first channel also waits for the end of the vertex before (its fog factor is then out of the FIFO)
   f_ok    <= not (G_FOG and fog_r = '1' and fq_n = 0) and not (G_LTAIL and f_c = 0 and t_busy = '1');
   f_end   <= f_v(FL) = '1' and f_j(FL) + 1 = e_n;
-  tail_g : if G_LTAIL generate
+  tail_g : if G_LAHEAD generate
+    e_en  <= ev_en(to_integer(f_x(1)));
+    e_cv  <= ev_cv2(to_integer(f_x(1)));
+    e_fog <= ev_fog(to_integer(f_x(FL-3))) when G_FOG else '0';
+    e_fs  <= unsigned(ev_fs(to_integer(f_x(FL-2))));
+    e_n   <= 6 when ev_two(to_integer(f_x(FL))) = '1' else 3;
+  elsif G_LTAIL generate
     e_en  <= t_en;
     e_cv  <= t_cv;
     e_fog <= t_fog;
@@ -1375,7 +1601,7 @@ begin
     e_fs  <= fs;
     e_n   <= f_n;
   end generate tail_g;
-  busy_o  <= '0' when st = S_IDLE and t_busy = '0' and (not G_LQUEUE or vq_n = 0) else '1';
+  busy_o  <= '0' when st = S_IDLE and t_busy = '0' and (not G_LAHEAD or ev_n = 0) and (not G_LQUEUE or vq_n = 0) else '1';
   done_o  <= done;
   front_o <= front;
   back_o  <= back;

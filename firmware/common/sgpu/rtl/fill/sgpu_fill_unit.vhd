@@ -98,11 +98,23 @@
 --   about one third of the clocks of a busy line were such waits (features
 --   L1). s_fmask_i has the lanes of a span in its first word.
 --
+--   G_FAST_CLEAR: the first span of a line can be the clear of the complete line (s_full_i: it has all pixels
+--   of the line, opaque, without Z, planes, stencil, protected bytes, blend code and logic operation). The unit
+--   then does not write its words: it gives its color to key_o and issues one word. The bank of the line buffer
+--   is empty (zero) at the start of a line, and the line buffer stores pixel XOR key: the unit does the XOR for
+--   its reads and writes, sgpu_line_buffer for the pixel port. Thus each word without a write has the color of
+--   the clear. key_o keeps its value until lend_i, then it is 0 (no
+--   clear). opaque_o counts one word for such a span.
+--
 --   Timing round 2026-12-16: the factor modes and the dst = 0 condition of
 --   G_BLEND_FULL are registers of stage 2; the stencil storage reads in
 --   stage 1 (G_EARLY_READ) and writes from a register; G_TEXTURE and
 --   G_PATTERN compute the coverage in stage 1 from registered lane
 --   coordinates (texture_g) and take the A4 alpha from a table of the span.
+--   Area round 2026-12-22: the table is distributed RAM (a4_tab_g), not
+--   flip-flops. It is loaded only for a span with a coverage other than 0 and
+--   15 (gradient with bit 3 of the mode word, A4 texture) and only if its
+--   alpha is not that of the table: such a span waits 15 clocks more.
 -------------------------------------------------------------------------------
 -- Copyright (c) 2026 by OHRZ
 -------------------------------------------------------------------------------
@@ -156,7 +168,9 @@ entity sgpu_fill_unit is
     -- G_LANE_HAZ: a word waits for an older word of the same address only if
     -- both write a common lane (with the planes; needs no other option). The
     -- spans of neighbour triangles share a word but no lane.
-    G_LANE_HAZ : boolean := false
+    G_LANE_HAZ : boolean := false;
+    -- G_FAST_CLEAR: an opaque span with all pixels of the line, the first span of the line, takes one clock (key_o)
+    G_FAST_CLEAR : boolean := false
     );
   port (
     clk_i       : in  std_logic;
@@ -170,6 +184,9 @@ entity sgpu_fill_unit is
     s_x1_i      : in  unsigned(G_X_BITS-1 downto 0);
     -- G_LANE_HAZ: the lanes of the span in its first word (all lanes: correct, but more waits)
     s_fmask_i   : in  std_logic_vector(G_FILL_W-1 downto 0) := (others => '1');
+    -- G_FAST_CLEAR: the span has all pixels of the line; clear color of the line: valid (= the alpha bits), R, G, B
+    s_full_i    : in  std_logic := '0';
+    key_o       : out std_logic_vector(24 downto 0);
     s_color_i   : in  argb_t;
     -- Z test, Z write, color planes; plane values (Z, R, G, B)
     s_z_i       : in  std_logic := '0';
@@ -272,6 +289,17 @@ architecture rtl of sgpu_fill_unit is
   signal dz_s2 : std_logic := '0';   -- stage 2: dst = 0 (premultiplied opaque), from stage 1
   signal full_data, full_raw : data_t;
   signal full_in : std_logic;
+  signal clr_in  : std_logic;                -- G_FAST_CLEAR: the span at the input is a clear of the line
+  signal first_r : std_logic := '1';         -- no span of the line yet
+  signal key_r   : std_logic_vector(24 downto 0) := (others => '0');
+  signal key_w, st5_store : data_t;          -- key for all lanes; the word of stage 5 as the line buffer stores it
+  signal cur_store : argb_t;                 -- the color of an opaque word as the line buffer stores it
+  signal cur_next : word_t := (others => '0');   -- G_FAST_CLEAR: cur_word + 1 (a register: short path to hz_r)
+  signal take_en  : std_logic;                   -- G_FAST_CLEAR: take without the issue (kept: take is one LUT after the issue)
+  function f_expand(k : std_logic_vector(24 downto 0)) return std_logic_vector is
+  begin
+    return (31 downto 24 => k(24)) & k(23 downto 0);
+  end function f_expand;
   -- planes: one clock after cur_word (the take and the issue go to the plane
   -- registers through iss_r and tk_r, thus they do not drive the adders and
   -- the many plane registers combinationally)
@@ -310,19 +338,10 @@ architecture rtl of sgpu_fill_unit is
   signal tex_s2 : std_logic := '0';            -- the span of stage 2 is textured (flat color)
   signal tex_cur : std_logic := '0';           -- the current span is textured
   signal tex_wait : std_logic := '0';          -- no issue in the clock of tk_r (see texture_g)
-  type a4tab_t is array (0 to 15) of std_logic_vector(7 downto 0);
-  -- stage 2: f_a4 of the span alpha, each coverage; one copy for each lane
-  -- (the 16:1 select, the saturate compare
-  -- and the factors of a lane read a table beside its multipliers; one table
-  -- for all lanes was the worst path group of earlier builds)
-  type a4tabs_t is array (0 to C_W-1) of a4tab_t;
-  signal a4tab : a4tabs_t;
+  signal tab_wait : std_logic := '0';          -- the alpha table is loaded, no issue (see a4_tab_g)
+  signal tab_need : std_logic;                 -- in the clock of tk_r: the span has coverages other than 0 and 15
+  signal a4_q : std_logic_vector(8*C_W-1 downto 0);   -- stage 2: f_a4 of the span alpha and the coverage of the lane
   attribute keep : string;
-  attribute keep of a4tab : signal is "true";
-  type a4x_t is array (0 to 15) of unsigned(16 downto 0);
-  signal a4x1 : a4x_t;                         -- stage 1: A * t * 17 + 128
-  type a4y_t is array (0 to 15) of unsigned(11 downto 0);
-  signal a4y : a4y_t;                          -- A * t (one clock before a4x1)
   signal lane2  : mask_t;                      -- st2.mask and tex_ok
   signal tex_t4 : std_logic_vector(4*C_W-1 downto 0) := (others => '1');   -- coverage of each lane
   signal stencil_ctrl : std_logic_vector(10 downto 0);
@@ -368,6 +387,8 @@ architecture rtl of sgpu_fill_unit is
   signal is_last   : std_logic;
   -- lanes of stage 3 that failed the Z test: zd3 without the stencil test, zs3 the stencil test; zf4 both, in stage 4
   signal zd3, zs3, zf4 : mask_t := (others => '0');
+  attribute extract_set : string;
+  attribute extract_set of zs3 : signal is "no";     -- the stencil test is late, the set input has a long setup
   signal nf_r      : natural range 0 to C_W := 0;   -- Z test fails of stage 5 (count of zf4)
   signal cur_mask  : mask_t;
   signal cur_first : std_logic := '0';     -- cur_word is the first word of the span
@@ -384,7 +405,7 @@ architecture rtl of sgpu_fill_unit is
   signal hold_blk  : std_logic;               -- hold register and stage 5 have the parity of the read
   signal rd_now    : std_logic;               -- read of the color in this clock
   signal pg, pg_x, pg_rd1, pg_id0 : std_logic;  -- G_COLOR_HOLD, parity ports: see pp_g
-  attribute keep of pg, pg_rd1 : signal is "true";
+  attribute keep of pg, pg_rd1, take_en : signal is "true";
   signal h_wr      : std_logic;               -- write of the hold register in this clock
   signal s_wr      : std_logic;               -- write of stage 5 in this clock
   signal to_hold   : std_logic;               -- stage 5 goes into the hold register
@@ -492,6 +513,10 @@ begin
   full_in <= '1' when (G_BLEND_FULL and s_blend_full_i = '1') or
                       (G_COLOR_MASK and s_preserve_i /= "0000") or
                       (G_LOGIC_OP and s_logic_i(4) = '1') else '0';
+  clr_in <= s_full_i and first_r when G_FAST_CLEAR and full_in = '0' and s_color_i(31 downto 24) = x"FF"
+            and not (G_ZBUFFER and s_z_i = '1') and not (G_GOURAUD and s_g_i = '1')
+            and not (G_STENCIL and s_stencil_i(10 downto 9) /= "00") else '0';
+  key_o  <= key_r;
   depth_g : for l in 0 to C_W-1 generate
     depth_ok(l) <= '0' when (G_STENCIL and stencil_ctrl(10) = '1') or
       (G_ZBUFFER and st2.z = '1' and
@@ -515,22 +540,32 @@ begin
     signal mode_c : unsigned(15 downto 0) := (others => '0');
     type cfgs_t is array (0 to C_W-1) of pat_cfg_t;
     signal cfg1 : cfgs_t;               -- one copy for each lane (fanout)
-    signal pat1 : std_logic := '0';     -- mode type /= 0 (stage 1)
+    signal tex_tk : std_logic := '0';   -- G_FAST_CLEAR: tk_r and tex_cur as a register
+    signal ram1 : std_logic := '0';     -- mode type 0: texture RAM (stage 1)
     signal u, v : std_logic_vector(16*C_W-1 downto 0);
     signal ram_t4, t4 : std_logic_vector(4*C_W-1 downto 0) := (others => '1');
     signal t4_r : std_logic_vector(4*C_W-1 downto 0) := (others => '1');
     -- the last OR goes into the D input (the set input has a long setup)
     attribute extract_reset : string;
     attribute extract_reset of t4_r : signal is "no";
+    -- the coverage goes to the color and to the factors of its lane (1.9 ns of route in an earlier build)
+    attribute max_fanout : integer;
+    attribute max_fanout of t4_r : signal is 12;
     signal texel : mask_t;
   begin
     assert G_GOURAUD report "G_TEXTURE and G_PATTERN require G_GOURAUD" severity failure;
-    tex_wait <= tk_r and tex_cur;
+    -- the same value in both forms: the register is the shorter path with G_FAST_CLEAR, the AND without it (OOC synthesis)
+    tex_wait <= tex_tk or tab_wait when G_FAST_CLEAR else (tk_r and tex_cur) or tab_wait;
+    -- the mode word is in hd_p(3) in the clock of tk_r (then in mode_c)
+    tab_need <= '1' when tex_cur = '1'
+                and ((G_PATTERN and hd_p(3)(18 downto 16) = "111" and hd_p(3)(19) = '1')
+                     or (G_TEX_A4 and (not G_PATTERN or hd_p(3)(18 downto 16) = "000"))) else '0';
     process(clk_i)
       variable c : pat_cfg_t;
     begin
       if rising_edge(clk_i) then
-        if take = '1' then tex_cur <= s_tex_i; end if;
+        if take = '1' then tex_cur <= s_tex_i and s_g_i; end if;   -- u, v and the mode are G planes
+        tex_tk <= take and s_tex_i and s_g_i;
         s1 <= tex_cur;
         tex_s2 <= s1;
         for k in 1 to 2 loop
@@ -553,11 +588,14 @@ begin
           mode_c <= hd_p(3)(31 downto 16);
         end if;
         c := f_pat_cfg(mode_c);
-        cfg1 <= (others => c);
-        pat1 <= '0';
-        if G_PATTERN and c.typ /= "000" then
-          pat1 <= '1';
+        if G_TEXTURE and (not G_PATTERN or c.typ = "000") then
+          c := f_pat_cfg(x"0000");
+          c.inv_h := '0';                  -- the pattern gives 0: the coverage is that of the texture RAM
+          ram1 <= '1';
+        else
+          ram1 <= '0';
         end if;
+        cfg1 <= (others => c);
         t4_r <= t4;
       end if;
     end process;
@@ -574,15 +612,24 @@ begin
     -- without G_TEXTURE the mode word 0 covers each pixel (ram_t4 = 15)
     pat_g : for l in 0 to C_W-1 generate
       -- the terms are kept as signals: the compares, then one level for the
-      -- partial ORs and one for the coverage (type 0 gives 15: without
-      -- G_TEXTURE no mux)
-      signal pt : pat_terms_t;
+      -- coverage (6 inputs). What does not depend on them (a span without
+      -- texture has the coverage 15, entry 15 of the alpha table; the texture
+      -- RAM; the gradient) comes with tg, that is an OR in this level
+      signal pt, px : pat_terms_t;
       attribute keep : string;
-      attribute keep of pt : signal is "true";
+      attribute keep of px : signal is "true";
     begin
       pt <= f_pattern_terms(eu(l), ev(l), cfg1(l));
-      t4(4*l+3 downto 4*l) <= std_logic_vector(f_pattern_join(pt, cfg1(l)))
-        when pat1 = '1' or not G_TEXTURE else ram_t4(4*l+3 downto 4*l);
+      process(all)
+      begin
+        px <= pt;
+        if s1 = '0' then
+          px.tg <= "1111";
+        elsif G_TEXTURE and ram1 = '1' then
+          px.tg <= unsigned(ram_t4(4*l+3 downto 4*l));
+        end if;
+      end process;
+      t4(4*l+3 downto 4*l) <= std_logic_vector(f_pattern_join(px, cfg1(l)));
       texel(l) <= '1' when t4_r(4*l+3 downto 4*l) /= "0000" else '0';
     end generate pat_g;
     tex_t4 <= t4_r;
@@ -707,25 +754,6 @@ begin
     full_pipe_p : process(clk_i)
     begin
       if rising_edge(clk_i) then
-        -- the alpha table of the span: x = A * t * 17 + 128 for the word of
-        -- stage 1, then f_a4 = (x + x >> 8) >> 8 for stage 2. A span without
-        -- texture or without factors has x = A * 256, thus A in each entry.
-        -- x < 2**16.
-        -- A textured span has one more clock (tex_wait): y = A * t, then x,
-        -- then a4tab. Without texture x = A * 256 does not need y.
-        if G_TEX_A4 or G_PATTERN then
-          for t in 0 to 15 loop
-            a4y(t) <= resize(unsigned(cur_color(31 downto 24)) * to_unsigned(t, 4), 12);
-            if tex_cur = '1' and cur_full = '1' then
-              a4x1(t) <= resize(shift_left(resize(a4y(t), 17), 4) + a4y(t) + 128, 17);
-            else
-              a4x1(t) <= '0' & unsigned(cur_color(31 downto 24)) & x"00";
-            end if;
-            for l in 0 to C_W-1 loop
-              a4tab(l)(t) <= std_logic_vector(resize(shift_right(resize(a4x1(t), 16) + shift_right(resize(a4x1(t), 16), 8), 8), 8));
-            end loop;
-          end loop;
-        end if;
         if take = '1' then
           -- cur_full: the span uses its own factors (else ONE,
           -- ONE_MINUS_SRC_ALPHA, the premultiplied operation)
@@ -745,6 +773,76 @@ begin
       end if;
     end process full_pipe_p;
 
+    -- The alpha table: entry t = f_a4(A, t), a small RAM for each lane (its read address is the coverage of the
+    -- lane). Entry 15 is A in each case: it is written in each clock from stage 1, thus it has the alpha of
+    -- stage 2, like st2.color. Only a coverage of 1 .. 14 needs the other entries. They are loaded in the clocks after
+    -- tk_r, if the table does not have them already for this alpha: x = 17 * A * t + 128, one addition for each
+    -- entry, f_a4 = (x + x >> 8) >> 8 (x < 2**16). A span without factors has x = A * 256, thus A in each entry.
+    -- No word is issued during the load, and the words of the span before leave stage 2 before the first write
+    -- (entry 0, its lane is not written).
+    a4_tab_g : if G_TEX_A4 or G_PATTERN generate
+      signal tab_v   : std_logic := '0';
+      signal tab_key : std_logic_vector(8 downto 0) := (others => '0');   -- with factors, A
+      signal tab_n   : unsigned(3 downto 0) := (others => '0');
+      signal tab_x   : unsigned(15 downto 0) := (others => '0');
+      signal tab_a17 : unsigned(12 downto 0) := (others => '0');
+      signal tab_wa  : unsigned(3 downto 0);
+      signal tab_wd  : std_logic_vector(7 downto 0);
+    begin
+      load_p : process(clk_i)
+        variable a : unsigned(7 downto 0);
+      begin
+        if rising_edge(clk_i) then
+          a := unsigned(cur_color(31 downto 24));
+          if tab_wait = '1' then
+            tab_n <= tab_n + 1;
+            tab_x <= tab_x + tab_a17;
+            if tab_n = 14 then
+              tab_wait <= '0';
+              tab_v    <= '1';
+            end if;
+          end if;
+          if tk_r = '1' then
+            tab_wait <= '0';                   -- a load that a flush left does not go on
+            if tab_need = '1' and (tab_v = '0' or tab_key /= cur_full & std_logic_vector(a)) then
+              tab_wait <= '1';
+              tab_v    <= '0';
+              tab_key  <= cur_full & std_logic_vector(a);
+              tab_n    <= (others => '0');
+              if cur_full = '1' then
+                tab_x   <= to_unsigned(128, 16);
+                tab_a17 <= a * to_unsigned(17, 5);
+              else
+                tab_x   <= a & x"00";
+                tab_a17 <= (others => '0');
+              end if;
+            end if;
+          end if;
+          if rst_i = '1' then
+            tab_wait <= '0';
+            tab_v    <= '0';
+          end if;
+        end if;
+      end process load_p;
+      tab_wa <= tab_n when tab_wait = '1' else "1111";
+      tab_wd <= std_logic_vector(resize(shift_right(tab_x + shift_right(tab_x, 8), 8), 8)) when tab_wait = '1' else
+                st1.color(31 downto 24);
+      ram_g : for l in 0 to C_W-1 generate
+        type a4tab_t is array (0 to 15) of std_logic_vector(7 downto 0);
+        signal a4tab : a4tab_t := (others => (others => '0'));
+        attribute ram_style : string;
+        attribute ram_style of a4tab : signal is "distributed";
+      begin
+        process(clk_i)
+        begin
+          if rising_edge(clk_i) then
+            a4tab(to_integer(tab_wa)) <= tab_wd;
+          end if;
+        end process;
+        a4_q(8*l+7 downto 8*l) <= a4tab(to_integer(unsigned(tex_t4(4*l+3 downto 4*l))));
+      end generate ram_g;
+    end generate a4_tab_g;
+
     lanes_g : for l in 0 to C_W-1 generate
       signal src, dst : argb_t;
       signal sf, df : unsigned(3 downto 0);
@@ -752,13 +850,13 @@ begin
     begin
       -- G_TEX_A4: the source alpha of a textured span with factors is
       -- A * t * 17 / 255 (rounded), as GL_MODULATE with a 4-bit alpha
-      -- (the table a4tab of the span)
+      -- (the table a4_tab_g)
       a4_g : if G_TEX_A4 or G_PATTERN generate
-        a4 <= a4tab(l)(to_integer(unsigned(tex_t4(4*l+3 downto 4*l))));
+        a4 <= a4_q(8*l+7 downto 8*l);
       else generate
         a4 <= st2.color(31 downto 24);
       end generate a4_g;
-      -- the alpha is a4 in each case (a4tab has A for a span without
+      -- the alpha is a4 in each case (the table has A for a span without
       -- texture or without factors), only the colors have a mux
       src(31 downto 24) <= a4;
       src(23 downto 0) <= clamp8(lv2(1, l)) & clamp8(lv2(2, l)) & clamp8(lv2(3, l))
@@ -863,7 +961,7 @@ begin
   -- stage 1 is the word issued now (not opaque direct), and the word is the
   -- word of a new span (take), the next word (issue) or the same word
   hz_p : process(clk_i)
-    variable w0 : word_t;
+    variable w0, wn : word_t;
     variable ha, hb, hc : boolean;
     variable forward_current, forward_new, early_current, early_new : boolean;
     variable rd_new : boolean;
@@ -880,8 +978,10 @@ begin
       if C_PL then
         w0 := word_of(s_x0_i);
         m0 := s_fmask_i;
+        wn := cur_word + 1;
+        if G_FAST_CLEAR then wn := cur_next; end if;
         for l in 0 to C_W-1 loop
-          m1(l) := to_sl(cur_word + 1 /= cur_last or l <= cur_l1);
+          m1(l) := to_sl(wn /= cur_last or l <= cur_l1);
         end loop;
         -- Stage 4 becomes the committing Z write next clock. Only opaque
         -- Z spans can issue then: a color read still needs the write port.
@@ -894,9 +994,9 @@ begin
         ha := (not early_new and (samel(st1, bank_i, w0, m0) or samel(st2, bank_i, w0, m0) or samel(st3, bank_i, w0, m0)))
               or (samel(st4, bank_i, w0, m0) and not (forward_new or early_new))
               or (issue = '1' and cur_direct = '0' and cur_bank = bank_i and cur_word = w0 and (not G_LANE_HAZ or (cur_mask and m0) /= C_M0));
-        hb := (not early_current and (samel(st1, cur_bank, cur_word + 1, m1)
-               or samel(st2, cur_bank, cur_word + 1, m1) or samel(st3, cur_bank, cur_word + 1, m1)))
-              or (samel(st4, cur_bank, cur_word + 1, m1) and not (forward_current or early_current));
+        hb := (not early_current and (samel(st1, cur_bank, wn, m1)
+               or samel(st2, cur_bank, wn, m1) or samel(st3, cur_bank, wn, m1)))
+              or (samel(st4, cur_bank, wn, m1) and not (forward_current or early_current));
         hc := (not early_current and (samel(st1, cur_bank, cur_word, cur_mask)
                or samel(st2, cur_bank, cur_word, cur_mask) or samel(st3, cur_bank, cur_word, cur_mask)))
               or (samel(st4, cur_bank, cur_word, cur_mask) and not (forward_current or early_current));
@@ -905,14 +1005,14 @@ begin
         -- address does not change, see the description)
         rd_new := full_in = '1' or s_color_i(31 downto 24) /= x"FF";
         ha := ha or (rd_new and hold_next(bank_i, w0, m0));
-        hb := hb or (cur_rd = '1' and hold_next(cur_bank, cur_word + 1, m1));
+        hb := hb or (cur_rd = '1' and hold_next(cur_bank, wn, m1));
         hc := hc or (cur_rd = '1' and hold_next(cur_bank, cur_word, cur_mask));
         if take = '1' then
           hz_r <= to_sl(ha);
-          il_r <= to_sl(w0 = word_of(s_x1_i - 1));
+          il_r <= to_sl(w0 = word_of(s_x1_i - 1)) or clr_in;
         elsif issue = '1' then
           hz_r <= to_sl(hb);
-          il_r <= to_sl(cur_word + 1 = cur_last);
+          il_r <= to_sl(wn = cur_last);
         else
           hz_r <= to_sl(hc);
         end if;
@@ -936,20 +1036,20 @@ begin
         if issue = '1' and cur_pipe = '1' and cur_z = '1' and z_wr = '1'
            and same(st5, cur_bank, cur_word) then
           z_forward_mask <= st5.mask;
-          z_forward_data <= dep5;
         end if;
+        z_forward_data <= dep5;     -- only used with a bit of the mask, thus no enable (timing)
       end if;
     end process forward_p;
   end generate z_forward_g;
 
   -- stage 2: the read data (G_LB_QREG: the output registers of the line buffer RAMs)
   qreg_g : if G_LB_QREG generate
-    q_r <= lb_q_i;
+    q_r <= lb_q_i xor key_w;
   else generate
     process(clk_i)
     begin
       if rising_edge(clk_i) then
-        q_r <= lb_q_i;
+        q_r <= lb_q_i xor key_w;
       end if;
     end process;
   end generate qreg_g;
@@ -979,9 +1079,16 @@ begin
   to_hold  <= st5.v and not s_wr when G_COLOR_HOLD else '0';
   hold_keep <= hold.v and not h_wr when G_COLOR_HOLD else '0';
   st5_data <= full_data when G_BLEND_FULL else sum_r;
+  -- G_FAST_CLEAR: the line buffer stores pixel XOR key. The writes of stage 5 and of the hold register use
+  -- st5_store, the words written at the issue cur_store (0 for the word of a clear: its color is the key)
+  key_w     <= replicate(f_expand(key_r)) when G_FAST_CLEAR else (others => '0');
+  st5_store <= st5_data xor key_w;
+  cur_store <= cur_color xor f_expand(key_r) when G_FAST_CLEAR else cur_color;
   -- a span with Z waits while its Z bank is not clear
   zblk  <= dirty(0) when zb = '0' else dirty(1);
-  take  <= '1' when s_valid_i = '1' and flush_i = '0'
+  take_en <= s_valid_i and not flush_i and not (to_sl(G_ZBUFFER) and s_z_i and zblk) when G_FAST_CLEAR else '0';
+  take  <= take_en and (not cur_v or (issue and is_last)) when G_FAST_CLEAR else
+           '1' when s_valid_i = '1' and flush_i = '0'
                     and (cur_v = '0' or (issue = '1' and is_last = '1'))
                     and not (G_ZBUFFER and s_z_i = '1' and zblk = '1') else '0';
   s_ready_o <= take;
@@ -994,7 +1101,7 @@ begin
     lb_bank_hi_o <= hold_hi when h_wr = '1' else bank_hi(5) when s_wr = '1' else cur_bank_hi;
     lb_word_o <= hold.word when h_wr = '1' else st5.word when s_wr = '1' else cur_word;
     lb_mask_o <= hold.mask when h_wr = '1' else st5.mask when s_wr = '1' else cur_mask;
-    lb_data_o <= hold_data when h_wr = '1' else st5_data when s_wr = '1' else replicate(cur_color);
+    lb_data_o <= hold_data when h_wr = '1' else st5_store when s_wr = '1' else replicate(cur_store);
     lb_read_o <= rd_now and (h_wr or s_wr);
 
     -- The same accesses for each parity bank of the line buffer (G_PARITY_PORTS). At most one
@@ -1055,7 +1162,7 @@ begin
       pp_bank_o(k) <= cur_bank when rk = '1' else aw_bank;
       pp_hi_o(k)   <= cur_bank_hi when rk = '1' else aw_hi;
       pp_data_o((k+1)*C_W*32-1 downto k*C_W*32) <=
-        hold_data when hk = '1' else st5_data when sk = '1' else replicate(cur_color);
+        hold_data when hk = '1' else st5_store when sk = '1' else replicate(cur_store);
     end generate pp_g;
   else generate
   lb_en_o   <= st5.v or (issue and not cur_pipe);
@@ -1064,8 +1171,7 @@ begin
   lb_bank_hi_o <= bank_hi(5) when st5.v = '1' else cur_bank_hi;
   lb_word_o <= st5.word when st5.v = '1' else cur_word;
   lb_mask_o <= st5.mask when st5.v = '1' else cur_mask;
-  lb_data_o <= full_data when G_BLEND_FULL and st5.v = '1' else
-               sum_r when st5.v = '1' else replicate(cur_color);
+  lb_data_o <= st5_store when st5.v = '1' else replicate(cur_store);
   lb_read_o <= issue and not cur_pipe and not cur_direct and st5.v when G_SPLIT_COLOR else '0';
   end generate hold_port_g;
   lb_read_bank_o <= cur_bank;
@@ -1097,8 +1203,9 @@ begin
       -- span
       if issue = '1' then
         cur_word <= cur_word + 1;
+        cur_next <= cur_next + 1;
         cur_first <= '0';
-        if cur_word = cur_last then
+        if (is_last = '1' and G_FAST_CLEAR) or (cur_word = cur_last and not G_FAST_CLEAR) then   -- or a clear
           cur_v <= '0';
         end if;
         if cur_opaque = '1' then
@@ -1110,7 +1217,16 @@ begin
       if take = '1' then
         cur_v      <= '1';
         cur_word   <= word_of(s_x0_i);
+        cur_next   <= word_of(s_x0_i) + 1;
         cur_last   <= word_of(s_x1_i - 1);
+        first_r    <= '0';
+        if clr_in = '1' then
+          -- the first word only (with the planes: il_r), it stays zero in the RAM
+          if not C_PL then
+            cur_last <= word_of(s_x0_i);
+          end if;
+          key_r <= '1' & s_color_i(23 downto 0);
+        end if;
         cur_x0     <= s_x0_i;
         cur_x1     <= s_x1_i;
         cur_first  <= '1';
@@ -1234,6 +1350,8 @@ begin
         end loop;
         dep4     <= dep3;
         dep5     <= dep4;
+      elsif G_TEXTURE or G_PATTERN then
+        st3.mask <= lane2;                 -- without a Z test the texel or the pattern still masks the lanes
       end if;
       if G_GOURAUD then
         for l in 0 to C_W-1 loop
@@ -1278,7 +1396,7 @@ begin
         if to_hold = '1' then
           hold      <= st5;
           hold_hi   <= bank_hi(5);
-          hold_data <= st5_data;
+          hold_data <= st5_store;
         elsif h_wr = '1' then
           hold.v <= '0';
         end if;
@@ -1324,6 +1442,11 @@ begin
           end if;
           zb <= not zb;
         end if;
+      end if;
+
+      if lend_i = '1' or rst_i = '1' then
+        first_r <= '1';
+        key_r   <= (others => '0');
       end if;
 
       if clear_i = '1' then

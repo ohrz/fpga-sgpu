@@ -50,6 +50,7 @@
  *              NULL).
  * -------------------------------------------------------------------------- */
 #define _DEFAULT_SOURCE
+#include "gl_writeback.h"
 #include "gl_backend.h"
 
 #ifdef SGPUGL_NO_HW
@@ -80,6 +81,8 @@ struct sgl_backend *sgl_backend_sw(void) { return NULL; }
 #define R_CTRL        0x008
 #define R_STATUS      0x00C
 #define R_VIDEO_SIZE  0x010
+#define R_H_TOTAL     0x014
+#define R_FRAME_CLOCKS 0x018
 #define R_FRAME_COUNT 0x01C
 #define R_CRC_OUT     0x024
 #define R_LINE_MISS   0x028
@@ -111,6 +114,20 @@ struct sgl_backend *sgl_backend_sw(void) { return NULL; }
 #define REC_KEEP      (12u << 20)        /* the vertex records after the job region that the buffer size keeps */
 
 struct sw_priv {
+    /* write-back (gl_writeback.h) */
+    struct {
+        int allowed;                /* the bitstream has the option, and all conditions are met */
+        int always;                 /* SGPU_WRITEBACK=2 */
+        struct wb_policy pol;       /* pol.on: the mode is on */
+        uint64_t base;              /* 32 MiB block of the pictures */
+        struct wb_strips strips;
+        uint32_t aborts, drops;     /* FILL_ABORT and WALK_DROP at the last frame */
+        unsigned strips_max;
+        uint32_t line;              /* WB_LINE */
+        uint32_t aborts_c, drops_c; /* growth of the counters before CTRL.clear, not yet in wb_frame */
+        double t_on, t_total;
+        unsigned changes, pictures, flips;
+    } wb;
     uint32_t stab[32];              /* n-bit stencil: the table of the next list (written in sw_submit) */
     int stab_set;
     uint32_t stab_hw[32];           /* the table last written to the registers (stab_hw_ok) */
@@ -141,10 +158,13 @@ struct sw_priv {
     struct sgpu_entry *tmp;   /* CPU sort */
     /* counters */
     double t_sec;
+    double wb_t;                    /* time and FRAME_COUNT of the last second (wb_second) */
+    uint32_t wb_n;
     uint32_t miss_s, miss0, sw0, fr0;
     struct sgpu_frame_stats sec;   /* hardware values of the last second */
     unsigned long long abort_t, drop_t, unsup_t, tri_drop_t, sort_drop_t;
     uint32_t amax_t, fmax_t;
+    unsigned long long late_t;
     unsigned frames, timeouts, refused;
     unsigned cut_frames;       /* frames without some of their draw calls: the list buffer was full */
     unsigned long long cut_draws;
@@ -193,6 +213,8 @@ static struct sw_priv *sig_priv;
 
 static inline uint32_t rd(const struct sw_priv *p, unsigned a) { return p->regs[a / 4]; }
 static inline void wr(struct sw_priv *p, unsigned a, uint32_t v) { p->regs[a / 4] = v; }
+
+static void wb_second(struct sw_priv *p, uint32_t late, uint32_t active);
 
 static double now_s(void)
 {
@@ -252,8 +274,16 @@ static int hardware_busy(const struct sw_priv *p)
     return (rd(p, R_STATUS) & 2u) || (sort & (SGPU_SORT_BUSY | SGPU_SORT_PENDING)) || (xf & SGPU_XF_CTRL_BUSY);
 }
 
+/* CTRL of a running program; the write-back mode is a bit of it */
+static void wr_ctrl(struct sw_priv *p, uint32_t extra)
+{
+    wr(p, R_CTRL, CTRL_OVERLAY | CTRL_LIST | (p->wb.pol.on ? SGPU_CTRL_WRITE_BACK : 0u) | extra);
+}
+
 static void restore(struct sw_priv *p)
 {
+    if (p->wb.allowed)   /* in each case: the display controller gets its own frame buffer back */
+        wr(p, R_CTRL, CTRL_OVERLAY | CTRL_LIST);
     wr(p, R_IRQ_ENABLE, 0);
     /* A timed-out job may still submit. Keep its walker alive until a
      * later opener can confirm that no buffer is pending. */
@@ -267,6 +297,148 @@ static void on_signal(int s)
         restore(sig_priv);
     signal(s, SIG_DFL);
     raise(s);
+}
+
+/* the growth of a counter that CTRL.clear sets to 0 */
+static uint32_t wb_delta(uint32_t now, uint32_t *last)
+{
+    uint32_t d = now >= *last ? now - *last : now;
+    *last = now;
+    return d;
+}
+
+static void wb_base(struct sw_priv *p)
+{
+    wr(p, SGPU_R_WB_BASE, (uint32_t)p->wb.base | wb_strip_bits(&p->wb.strips));
+    if (p->wb.strips.n > p->wb.strips_max)
+        p->wb.strips_max = p->wb.strips.n;
+    if (getenv("SGPU_VERBOSE"))
+        fprintf(stderr, "sgpuGL sw: %.3f s: %u strips\n", now_s() - p->t0, p->wb.strips.n);
+}
+
+static void wb_switch(struct sw_priv *p, int on, const char *why)
+{
+    double t = now_s();
+    p->wb.pol.on = on;
+    if (on) {
+        p->wb.t_on = t;
+        p->wb.strips.wait = 4u;
+        p->wb.changes++;
+        p->wb.flips = SGPU_WB_FLIPS(rd(p, SGPU_R_WB_STAT));
+    } else {
+        p->wb.t_total += t - p->wb.t_on;
+    }
+    p->wb.aborts = rd(p, R_FILL_ABORT);
+    wr_ctrl(p, 0);
+    if (getenv("SGPU_VERBOSE"))
+        fprintf(stderr, "sgpuGL sw: %.3f s: %s (%s)\n", t - p->t0, on ? "write-back" : "direct mode", why);
+}
+
+/* before the list of a frame: the mode of the next frames */
+static void wb_frame(struct sw_priv *p, int opaque)
+{
+    double t = now_s();
+    uint32_t drops = p->wb.drops_c + wb_delta(rd(p, R_WALK_DROP), &p->wb.drops);
+    uint32_t aborts = p->wb.aborts_c + wb_delta(rd(p, R_FILL_ABORT), &p->wb.aborts);
+    p->wb.drops_c = p->wb.aborts_c = 0;
+    if (p->wb.pol.on) {
+        uint32_t s = rd(p, SGPU_R_WB_STAT);
+        p->wb.pictures += (SGPU_WB_FLIPS(s) - p->wb.flips) & 63u;
+        p->wb.flips = SGPU_WB_FLIPS(s);
+        if (!opaque) {
+            wb_switch(p, 0, "the frame does not cover the screen");
+        } else if (t - p->wb.t_on > 1. && !(s & SGPU_WB_SCAN)) {
+            wb_switch(p, 0, "no display controller");
+            p->wb.allowed = 0;
+            fprintf(stderr, "sgpuGL sw: the display controller does not take the pictures: direct mode\n");
+        } else if (wb_strips_frame(&p->wb.strips, drops, t)) {
+            wb_base(p);
+        }
+        return;
+    }
+    if (!opaque) {
+        p->wb.pol.score = 0;
+        return;
+    }
+    uint32_t late = aborts + drops;
+    if (p->wb.always || wb_policy_frame(&p->wb.pol, late, t))
+        wb_switch(p, 1, p->wb.always ? "SGPU_WRITEBACK=2" : "late lines");
+}
+
+/* late: WB_LINE before CTRL.clear */
+static void wb_second(struct sw_priv *p, uint32_t late, uint32_t active)
+{
+    p->wb.aborts_c += wb_delta(p->sec.fill_abort, &p->wb.aborts);
+    p->wb.drops_c += wb_delta(p->sec.walk_drop, &p->wb.drops);
+    p->wb.aborts = p->wb.drops = 0;   /* CTRL.clear */
+    uint32_t h = rd(p, R_H_TOTAL), f = rd(p, R_FRAME_CLOCKS), n = rd(p, R_FRAME_COUNT);
+    double t = now_s(), dt = t - p->wb_t;
+    uint32_t dn = n - p->wb_n;
+    p->wb_t = t, p->wb_n = n;
+    if (!h || !f || !dn || dt < .5)
+        return;
+    /* the clocks between two lines, 3 % less as a margin */
+    double line_clocks = .97 * WB_CORE_HZ * dt / dn * h / f;
+    const int known = p->wb.line != 0;
+    p->wb.line = line_clocks < 8191. ? (uint32_t)line_clocks : 8191u;
+    wr(p, SGPU_R_WB_LINE, p->wb.line);
+    if (!known || !p->wb.pol.on || t - p->wb.t_on < 1.)
+        return;
+    if (wb_strips_second(&p->wb.strips, active, p->caps >> 16, t))
+        wb_base(p);
+    if (p->wb.strips.n > 1u)
+        return;                     /* more objects than the direct mode can have */
+    /* lost objects count too: the direct mode loses them in the same way */
+    if (!p->wb.always && wb_policy_second(&p->wb.pol, late | p->sec.walk_drop, t))
+        wb_switch(p, 0, "no late lines");
+}
+
+/* the conditions of the mode except those of a frame; used: bytes of the list window that have another user */
+static void wb_init(struct sw_priv *p, size_t used)
+{
+    const char *e = getenv("SGPU_WRITEBACK");
+    const char *why = NULL;
+    if (!(rd(p, SGPU_R_CAPS3) & SGPU_CAPS3_WRITE_BACK)) {
+        /* a bitstream without the option: no access to its registers */
+        if (e && e[0] > '0')
+            fprintf(stderr, "sgpuGL sw: write-back off: the bitstream does not have it (G_WRITE_BACK)\n");
+        return;
+    }
+    p->wb.base = wb_place(p->m1_addr, p->m1_size, used);
+    if (e && e[0] == '0')
+        why = "SGPU_WRITEBACK=0";
+    else if (!p->wb.base)
+        why = "no room for the pictures in the list window";
+    else if ((uint64_t)p->W * p->H * 4u > WB_PICTURE || p->W % 32u)
+        why = "video mode not supported";
+    else if (!wb_display_ok(p->W, p->H))
+        why = "the frame buffer of the display does not have 32 bits for each pixel in the size of the mode";
+    if (why) {
+        fprintf(stderr, "sgpuGL sw: write-back off: %s\n", why);
+        return;
+    }
+    p->wb.allowed = 1;
+    p->wb.always = e && e[0] == '2';
+    p->wb.pol.need = 2;
+    p->wb.strips.n = 1, p->wb.strips.w = p->W;
+    wb_base(p);
+    wb_guard(p->regs, CTRL_LIST, CTRL_OVERLAY | CTRL_LIST, p->ctrl0 & ~(CTRL_LIST | SGPU_CTRL_WRITE_BACK));
+    fprintf(stderr, "sgpuGL sw: write-back %s, pictures at 0x%08llx\n", p->wb.always ? "on" : "at overload",
+            (unsigned long long)(p->wb.base + WB_PICTURE));
+}
+
+/* test: waits until the picture of the active list is on the display (no other list waits for its swap) */
+static void wb_settle(struct sw_priv *p)
+{
+    double t0 = now_s(), t1 = t0;
+    uint32_t s, last = rd(p, SGPU_R_WB_STAT);
+    while (now_s() - t0 < 2. && now_s() - t1 < .3) {
+        usleep(2000);
+        s = rd(p, SGPU_R_WB_STAT);
+        if (((s ^ last) & ~SGPU_WB_BUSY) || (s & (SGPU_WB_READY | SGPU_WB_BUSY)))
+            t1 = now_s();
+        last = s;
+    }
 }
 
 static void add_second(struct sw_priv *p)
@@ -288,7 +460,11 @@ static void add_second(struct sw_priv *p)
     p->fmax_t = s->fill_max_clocks > p->fmax_t ? s->fill_max_clocks : p->fmax_t;
     if (p->port)
         p->port_bad |= rd(p, SGPU_R_SORT_CTRL) & (SGPU_SORT_REF_ANY | SGPU_SORT_LOST);   /* the clear takes them away */
-    wr(p, R_CTRL, CTRL_OVERLAY | CTRL_LIST | CTRL_CLEAR);
+    const uint32_t late = p->wb.allowed ? rd(p, SGPU_R_WB_LINE) >> 16 : 0;
+    p->late_t += late;
+    wr_ctrl(p, CTRL_CLEAR);
+    if (p->wb.allowed)
+        wb_second(p, late, s->walk_active_max);
 }
 
 static int wait_idle(struct sw_priv *p)
@@ -461,11 +637,17 @@ static int sw_init(struct sgl_backend *b, unsigned *w, unsigned *h, uint32_t *ca
     p->tmp = malloc(p->buf_bytes);
     if (!p->tmp)
         goto fail;
-    if (wait_idle(p))
+    p->ctrl0 = rd(p, R_CTRL) & ~SGPU_CTRL_WRITE_BACK;
+    /* a program before this one can leave an open list swap with the list mode off: the swap then never ends */
+    if (!(p->ctrl0 & CTRL_LIST) && (rd(p, R_STATUS) & 2u))
+        wr(p, R_CTRL, CTRL_OVERLAY | CTRL_LIST);
+    if (wait_idle(p)) {
+        fprintf(stderr, "sgpuGL: the hardware does not become idle\n");
+        wr(p, R_CTRL, p->ctrl0);
         goto fail;
+    }
     const char *cf = getenv("SGPU_CRC_FRAME");
     p->crc_frame = cf ? strtol(cf, NULL, 0) : -1;
-    p->ctrl0 = rd(p, R_CTRL);
     wr(p, R_LIST_MAX, 0);
     wr(p, R_IRQ_STATUS, 3);
     wr(p, R_IRQ_ENABLE, 2);   /* swap */
@@ -513,10 +695,12 @@ static int sw_init(struct sgl_backend *b, unsigned *w, unsigned *h, uint32_t *ca
     b->raster_caps3 = rd(p, SGPU_R_CAPS3);
     if (b->raster_caps3 & (SGPU_CAPS3_LATE_LIMIT | SGPU_CAPS3_LINE_SKIP)) {
         /* the active objects of a line while the line walker is late (SGPU_WALK_LIMIT=0: no limit); the jump to the
-         * next line when the active list is full (SGPU_LINE_SKIP=0: off). A bit without its option reads 0. */
-        const char *ll = getenv("SGPU_WALK_LIMIT"), *sk = getenv("SGPU_LINE_SKIP");
+         * next line when the active list is full (SGPU_LINE_SKIP=0: off) or when a late line waits for the list
+         * (SGPU_LATE_SKIP=0: off). A bit without its option reads 0. */
+        const char *ll = getenv("SGPU_WALK_LIMIT"), *sk = getenv("SGPU_LINE_SKIP"), *ls = getenv("SGPU_LATE_SKIP");
         wr(p, SGPU_R_WALK_LIMIT, (ll ? (uint32_t)strtoul(ll, NULL, 0) & 0xFFFFu : LATE_LIMIT) |
-                                     (sk && sk[0] == '0' ? 0u : SGPU_WALK_LINE_SKIP));
+                                     (sk && sk[0] == '0' ? 0u : SGPU_WALK_LINE_SKIP) |
+                                     (ls && ls[0] == '0' ? 0u : SGPU_WALK_LATE_SKIP));
     }
     {
         const char *ov = getenv("SGPU_ASYNC");
@@ -527,11 +711,12 @@ static int sw_init(struct sgl_backend *b, unsigned *w, unsigned *h, uint32_t *ca
     {
         /* the rest of the list window after the job regions: vertex records that stay (SGPU_XF_CACHE=0: none) */
         size_t used = p->nbuf * p->buf_bytes + p->njob * XF_BYTES;
+        wb_init(p, p->xf ? used + REC_KEEP : used);
         const char *rc = getenv("SGPU_XF_CACHE");
         if (p->xf && p->m1_size >= used + (1u << 20) && !(rc && rc[0] == '0')) {
             b->rec_mem = p->lmem + used;
             b->rec_bus = (uint32_t)(p->m1_addr + used);
-            b->rec_size = p->m1_size - used;
+            b->rec_size = (p->wb.allowed ? (size_t)(p->wb.base + WB_PICTURE - p->m1_addr) : p->m1_size) - used;
             const char *rb = getenv("SGPU_XF_CACHE_BYTES");   /* test: a small ring (wrap and reuse) */
             if (rb && strtoul(rb, NULL, 0) < b->rec_size)
                 b->rec_size = strtoul(rb, NULL, 0);
@@ -670,9 +855,75 @@ static int wait_swap(struct sw_priv *p, uint32_t before, uint32_t addr)
     return -1;
 }
 
+/* a copy (malloc) of n units of the sorted list of the hardware in the format of sgpu_list.h, *n is then its length */
+static struct sgpu_entry *hw_list(struct sw_priv *p, const void *src, size_t *n)
+{
+    memcpy(p->tmp, src, *n * sizeof *p->tmp);   /* src is uncached */
+    size_t m = sgpu_list_unflat(NULL, p->tmp, *n);
+    struct sgpu_entry *l = malloc((m + 1) * sizeof *l);
+    if (l)
+        *n = sgpu_list_unflat(l, p->tmp, *n);
+    return l;
+}
+
 /* the CRC check of one frame: the list stays on the screen, CRC_OUT against the reference render */
+/* pixels of the displayed picture in the memory that are not equal to the reference */
+static unsigned wb_wrong(struct sw_priv *p, unsigned idx, const uint32_t *ref)
+{
+    const volatile uint32_t *m =
+        (const volatile uint32_t *)(const void *)(p->lmem + (size_t)(p->wb.base - p->m1_addr) + idx * (size_t)WB_PICTURE);
+    unsigned n = 0;
+    for (size_t i = 0; i < (size_t)p->W * p->H; i++)
+        n += ((m[i] ^ ref[i]) & 0xFFFFFFu) != 0u;
+    return n;
+}
+
+static int wb_wait(struct sw_priv *p, uint32_t bit)
+{
+    double t = now_s();
+    while (!(rd(p, SGPU_R_WB_STAT) & bit))
+        if (now_s() - t > .5)
+            return 0;
+        else
+            usleep(500);
+    return 1;
+}
+
+/* The static list of crc_check in both modes. The first picture after the change to write-back has the lines of the direct
+ * mode as the display gets them, the second one is a picture of the write-back mode. */
+static void wb_check(struct sw_priv *p, unsigned frame, const uint32_t *ref)
+{
+    unsigned wrong[2] = { 0, 0 };
+    int ok;
+    wr(p, R_CTRL, CTRL_OVERLAY | CTRL_LIST);
+    ok = wb_wait(p, SGPU_WB_DIRECT);
+    usleep(100000);
+    wr(p, R_CTRL, CTRL_OVERLAY | CTRL_LIST | SGPU_CTRL_WRITE_BACK);
+    ok = ok && wb_wait(p, SGPU_WB_SCAN);
+    unsigned direct = (rd(p, SGPU_R_WB_STAT) >> 4) & 3u;
+    wb_settle(p);
+    uint32_t s = rd(p, SGPU_R_WB_STAT);
+    unsigned idx = (s >> 4) & 3u;
+    if (ok && idx != direct) {
+        wrong[0] = wb_wrong(p, idx, ref);
+        wrong[1] = wb_wrong(p, direct, ref);
+        fprintf(stderr, "sgpuGL CRC frame %u: wrong pixels: write-back %u (%.2f %%, %u strips), direct %u (%.2f %%), "
+                "WB_STAT %04x\n", frame, wrong[0], 100. * wrong[0] / ((double)p->W * p->H), p->wb.strips.n,
+                wrong[1], 100. * wrong[1] / ((double)p->W * p->H), s);
+    } else {
+        fprintf(stderr, "sgpuGL CRC frame %u: no picture in the memory, WB_STAT %04x\n", frame, s);
+    }
+    wr_ctrl(p, 0);
+    if (!p->wb.pol.on) {
+        wb_wait(p, SGPU_WB_DIRECT);
+        usleep(50000);
+    }
+}
+
 static void crc_check(struct sw_priv *p, const struct sgl_frame *f, struct sgpu_frame_stats *st)
 {
+    if (p->wb.pol.on)
+        wb_settle(p);
     uint32_t fr = rd(p, R_FRAME_COUNT), miss = rd(p, R_LINE_MISS), ab = rd(p, R_FILL_ABORT);
     double t = now_s();
     while ((uint32_t)(rd(p, R_FRAME_COUNT) - fr) < 3u && now_s() - t < 1.0)
@@ -680,15 +931,19 @@ static void crc_check(struct sw_priv *p, const struct sgl_frame *f, struct sgpu_
     uint32_t crc = rd(p, R_CRC_OUT);
     uint32_t dmiss = rd(p, R_LINE_MISS) - miss, dab = rd(p, R_FILL_ABORT) - ab;
     size_t n;
+    struct sgpu_entry *hl = NULL;
+    const struct sgpu_entry *list = p->tmp;
     if (p->xf_run && !p->xf_compare) {
         /* the list of the frame is only the CPU part: the reference of the sorted list of the hardware */
         n = rd(p, SGPU_R_SORT_UNITS) + 1u;
         if (n > p->buf_units)
             n = p->buf_units;
-        memcpy(p->tmp, p->lmem + (p->buf ^ 1u) * p->buf_bytes, n * sizeof *p->tmp);
+        list = hl = hw_list(p, p->lmem + (p->buf ^ 1u) * p->buf_bytes, &n);
+        if (!hl)
+            return;
         /* the hash of the list: equal with and without SGPU_XF_PORT=0, also for a frame that the fill unit cannot show */
         uint64_t h = UINT64_C(1469598103934665603);
-        const uint32_t *w = (const uint32_t *)(const void *)p->tmp;
+        const uint32_t *w = (const uint32_t *)(const void *)list;
         for (size_t i = 0; i < 4u * n; i++)
             h = (h ^ w[i]) * UINT64_C(1099511628211);
         fprintf(stderr, "sgpuGL CRC frame %u: reference of the sorted list of the hardware (SGPU_XF_COMPARE=1: of the "
@@ -706,9 +961,12 @@ static void crc_check(struct sw_priv *p, const struct sgl_frame *f, struct sgpu_
     sgpu_ref_set_pattern(!!(p->be->raster_caps3 & SGPU_CAPS3_PATTERN));
     sgpu_ref_set_texture(p->tex, p->tex_wb, p->tex_hb);
     sgpu_ref_set_texture_a4(p->tex_a4);
-    if (n && ovl && sgpu_ref_render_caps(p->tmp, n, p->W, p->H, ovl, caps) >= 0)
+    if (n && ovl && sgpu_ref_render_caps(list, n, p->W, p->H, ovl, caps) >= 0)
         ref = sgl_crc_rgb(ovl, p->W, p->H);
+    if (ovl && p->wb.allowed && f->opaque)
+        wb_check(p, f->frame, ovl);
     free(ovl);
+    free(hl);
     st->crc_out = crc;
     fprintf(stderr, "sgpuGL CRC frame %u: CRC_OUT %08x, reference %08x: %s (LINE_MISS +%u, FILL_ABORT +%u in %u frames)\n",
             f->frame, crc, ref, crc == ref ? "PASS" : "FAIL", dmiss, dab, (unsigned)(rd(p, R_FRAME_COUNT) - fr));
@@ -765,14 +1023,15 @@ static void xf_frame_done(struct sw_priv *p, const struct sgl_frame *f, struct s
     size_t n = rd(p, SGPU_R_SORT_UNITS) + 1u;
     if (n > p->buf_units)
         n = p->buf_units;
-    memcpy(p->tmp, dst, n * sizeof *p->tmp);
+    struct sgpu_entry *hl = hw_list(p, dst, &n);
     int tie = f->xf && f->xf->tie;
-    if (sgl_xf_compare(f, p->tmp, n, p->H, tie ? "sw (tie)" : "sw") == 0)
+    if (hl && sgl_xf_compare(f, hl, n, p->H, tie ? "sw (tie)" : "sw") == 0)
         p->xf_equal++;
     else if (tie)
         p->xf_ties++;
     else
         p->xf_differ++;
+    free(hl);
 }
 
 /* the sort refused the list of a frame: the image before stays, the next frames use the measured length */
@@ -923,6 +1182,8 @@ static int sw_submit(struct sgl_backend *b, const struct sgl_frame *f, struct sg
         p->stab_hw_ok = 1;
         p->stab_set = 0;
     }
+    if (p->wb.allowed)
+        wb_frame(p, f->opaque);
     static int verbose = -1;
     if (verbose < 0)
         verbose = getenv("SGPU_VERBOSE") != NULL;
@@ -1109,6 +1370,8 @@ static void sw_term(struct sgl_backend *b)
     complete(b);
     if (getenv("SGPU_VERBOSE")) {
         /* CRC_OUT of the last frame, two video frames after its swap (test: equal with and without overlap) */
+        if (p->wb.pol.on)
+            wb_settle(p);
         uint32_t fr = rd(p, R_FRAME_COUNT);
         double t = now_s();
         while ((uint32_t)(rd(p, R_FRAME_COUNT) - fr) < 3u && now_s() - t < 0.3)
@@ -1147,6 +1410,15 @@ static void sw_term(struct sgl_backend *b)
             dt, p->frames, dt > 0 ? p->frames / dt : 0.0, rd(p, R_SWAP_COUNT) - p->sw0, rd(p, R_FRAME_COUNT) - p->fr0,
             p->timeouts, rd(p, R_LINE_MISS) - p->miss0, p->abort_t, p->drop_t, p->amax_t, p->caps >> 16, p->fmax_t,
             p->unsup_t, p->tri_drop_t, p->sort_drop_t, p->refused, p->cut_frames, p->cut_draws);
+    if (p->wb.allowed && getenv("SGPU_VERBOSE"))
+        fprintf(stderr, "sgpuGL sw: %llu lines late in the model of the direct mode (%u clocks per line)\n", p->late_t, p->wb.line);
+    if (p->wb.changes) {
+        if (p->wb.pol.on)
+            p->wb.t_total += now_s() - p->wb.t_on;
+        fprintf(stderr, "sgpuGL sw write-back: %.1f s, %u times on, up to %u strips, %u pictures (%.1f fps), WB_STAT %04x%s\n", p->wb.t_total,
+                p->wb.changes, p->wb.strips_max, p->wb.pictures, p->wb.t_total > 0 ? p->wb.pictures / p->wb.t_total : 0.0,
+                rd(p, SGPU_R_WB_STAT), rd(p, SGPU_R_WB_STAT) & SGPU_WB_ERROR ? " (write error)" : "");
+    }
     restore(p);
     sig_priv = NULL;
     if (p->lmem != p->mem)
@@ -1204,8 +1476,10 @@ static int sw_stencil_table(struct sgl_backend *b, const uint32_t words[32], uns
     if (bits <= 1)
         return 0;   /* one-bit stencil: no table */
     /* the registers keep the table: the same table again needs no write (and no wait for the swap before it) */
-    if (p->stab_hw_ok && !memcmp(p->stab_hw, words, sizeof p->stab_hw))
+    if (p->stab_hw_ok && !memcmp(p->stab_hw, words, sizeof p->stab_hw)) {
+        p->stab_set = 0;   /* a table of a frame that was refused before its write must not be written now */
         return 0;
+    }
     memcpy(p->stab, words, sizeof p->stab);
     p->stab_set = 1;
     return 0;

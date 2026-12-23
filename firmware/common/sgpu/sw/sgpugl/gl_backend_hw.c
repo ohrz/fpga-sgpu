@@ -61,8 +61,9 @@
  *
  *              Two CPU cores (SGPU_THREADS=n; default 2, or 1 with a single
  *              online CPU; 1: no thread): large loops of a draw call (vertex
- *              records, compare of client arrays, leaf boxes, copies) are
- *              cut into parts; the calling thread and the worker take them.
+ *              records, compare of client arrays, leaf boxes, copies, the
+ *              vertices of points and lines in gl_draw.c) are cut into
+ *              parts; the calling thread and the worker take them.
  *              The draw call returns when all parts are done, and no result
  *              depends on the cut. SGPU_THREADS_MIN=n (test): the smallest
  *              part of each loop. No threads in the WebAssembly build.
@@ -300,6 +301,9 @@ static unsigned par_run(uint32_t n, uint32_t min, par_fn f, void *a)
     f(a, 0, 0, n);
     return 1;
 }
+
+_Static_assert(PAR_PARTS == SGL_PARTS, "the parts of a loop");
+unsigned sgl_par_run(uint32_t n, uint32_t min, par_fn f, void *a) { return par_run(n, min, f, a); }
 
 #ifdef PAR_THREADS
 typedef atomic_int par_flag;
@@ -593,6 +597,7 @@ void sgl_xf_drop(struct sgl_ctx *c)
     x->ndesc = 0;
     x->nseq = 0;
     x->clip_tris = 0;
+    x->hidden = 0;
     data_rewind(x, 0);
     x->bank = 0;
     x->nb = 0;
@@ -724,11 +729,7 @@ static uint32_t *desc_alloc(struct sgl_xf_frame *x, size_t slots)
  * sum / 2^16) by less than 2 LSB. Each condition is linear in X, Y, Z, W, thus linear in the position: its largest and
  * smallest value over the box (over the 8 corners) are the value at the center plus and minus the sum of |gradient|
  * times the half size of the box. */
-struct box_corners {
-    double c[4];      /* X, Y, Z, W of the center, in the units of sgpu_xf_matrix */
-    double a[4][3];   /* their gradients (the matrix / 2^16) */
-    double e[3];      /* the half size of the box */
-};
+#define box_corners sgl_xf_box   /* gl_backend_hw.h */
 
 static void box_make(const struct sgl_ctx *c, const int32_t lo[3], const int32_t hi[3], struct box_corners *b)
 {
@@ -939,10 +940,13 @@ struct sgl_xf_cache {
     unsigned long wraps, refused;   /* of the ring: wrap arounds, allocations refused by a pinned range */
     /* the range in rec_mem of the entry with the same index (end 0: none): a small table for the search */
     struct { uint32_t off, end; } span[REC_SETS * REC_WAYS];
+    /* the entries in rec_mem in the sequence of their offsets (index + 1, 0: none); cur: the first one from head on */
+    uint16_t next[REC_SETS * REC_WAYS + 1u], prev[REC_SETS * REC_WAYS + 1u], first, last, cur;
     uint64_t clock;
     uint32_t seen[REC_SEEN];   /* the hash of the key with the color at the last use as a patched copy */
     struct { uint32_t hash; uint8_t stale, probe; } vol[REC_VOL];   /* by rec_hash: stale uses in a row, uses since */
     unsigned long colors, direct;   /* statistics: color entries made, draw calls written to rec_mem directly */
+    unsigned long kept, batches;    /* statistics: uses of batches that stay, such batches made (batch_find) */
 };
 
 /* rec_mem: the ring of the records that stay, then two halves for the records of client arrays that change at each
@@ -980,6 +984,7 @@ static void cache_clear(struct sgl_xf_cache *h)
     h->shadow_bytes = 0;
     memset(h->e, 0, sizeof h->e);
     memset(h->span, 0, sizeof h->span);
+    h->first = h->last = h->cur = 0;
     h->bytes = 0;
     h->head = 0;
 }
@@ -1004,10 +1009,10 @@ void sgl_xf_cache_free(struct sgl_ctx *c)
         fprintf(stderr,
                 "sgpuGL: record ring: %lu wrap arounds, %lu allocations refused (records of a frame in use); lookups: "
                 "%lu hits, %lu misses, %lu stale (client arrays changed), %lu not cacheable, %lu of the hits with another color, "
-                "%lu color entries made, %lu changing arrays written directly\n",
+                "%lu color entries made, %lu changing arrays written directly, %lu batches of leaves made, %lu uses of them\n",
                 c->xf->cache->wraps, c->xf->cache->refused, c->xf->cache->hits, c->xf->cache->misses,
                 c->xf->cache->stale_hits, c->xf->cache->uncached, c->xf->cache->patched, c->xf->cache->colors,
-                c->xf->cache->direct);
+                c->xf->cache->direct, c->xf->cache->batches, c->xf->cache->kept);
     cache_clear(c->xf->cache);
     free(c->xf->cache);
     c->xf->cache = NULL;
@@ -1019,7 +1024,15 @@ static int entry_used(const struct rec_entry *e) { return e->rec || e->bus; }
 
 static void entry_drop(struct sgl_xf_cache *h, struct rec_entry *e)
 {
-    h->span[e - &h->e[0][0]].end = 0;
+    const unsigned i = (unsigned)(e - &h->e[0][0]);
+    if (h->span[i].end) {
+        const uint16_t n = h->next[i + 1u], p = h->prev[i + 1u];
+        *(p ? &h->next[p] : &h->first) = n;
+        *(n ? &h->prev[n] : &h->last) = p;
+        if (h->cur == i + 1u)
+            h->cur = n;
+        h->span[i].end = 0;
+    }
     if (e->rec) {
         h->bytes -= 32u * (size_t)e->key.nrec;
         free(e->rec);
@@ -1050,31 +1063,53 @@ static void drop_copies(struct sgl_xf_cache *h)
             }
 }
 
-/* n bytes of rec_mem (a ring): the entries in the range are dropped. -1: the range has records of a frame from
- * `pinned` on (this frame, or the frame that the hardware reads). */
+/* n bytes of rec_mem (a ring): the entries in the range are dropped. A range with records of a frame from `pinned` on
+ * (this frame, or the frame that the hardware reads) stays: the next range behind it is taken. -1: no range. The caller
+ * calls ring_put before the next ring_alloc. */
 static int ring_alloc(struct sgl_xf_cache *h, size_t size, size_t n, uint64_t pinned, size_t *off)
 {
     n = (n + 63u) & ~(size_t)63u;
     if (n > size)
         return -1;
-    size_t o = h->head + n > size ? 0 : h->head;
-    struct rec_entry *all = &h->e[0][0];
-    for (int pass = 0; pass < 2; pass++)
-        for (unsigned i = 0; i < REC_SETS * REC_WAYS; i++) {
-            if (!h->span[i].end || h->span[i].off >= o + n || h->span[i].end <= o)
-                continue;
-            if (pass == 0 && all[i].frame >= pinned) {
+    const struct rec_entry *all = &h->e[0][0];
+    size_t o = h->head;
+    unsigned e = h->cur, t;
+    int wrap = 0;
+    for (;;) {
+        if (o + n > size) {
+            if (wrap++) {
                 h->refused++;
                 return -1;
             }
-            if (pass == 1)
-                entry_drop(h, &all[i]);
+            o = 0, e = h->first;
+            h->wraps++;
         }
-    if (o < h->head)
-        h->wraps++;
+        for (t = e; t && h->span[t - 1u].off < o + n && all[t - 1u].frame < pinned; t = h->next[t])
+            ;
+        if (!t || h->span[t - 1u].off >= o + n)
+            break;
+        o = (h->span[t - 1u].end + 63u) & ~(size_t)63u;
+        e = h->next[t];
+    }
+    while (e && h->span[e - 1u].off < o + n) {
+        t = h->next[e];
+        entry_drop(h, &h->e[0][0] + (e - 1u));
+        e = t;
+    }
+    h->cur = (uint16_t)e;
     h->head = o + n;
     *off = o;
     return 0;
+}
+
+/* the entry e has the range of the last ring_alloc */
+static void ring_put(struct sgl_xf_cache *h, const struct rec_entry *e, size_t off, size_t n)
+{
+    const unsigned i = (unsigned)(e - &h->e[0][0]) + 1u, c = h->cur, p = c ? h->prev[c] : h->last;
+    h->span[i - 1u].off = (uint32_t)off, h->span[i - 1u].end = (uint32_t)(off + n);
+    h->next[i] = (uint16_t)c, h->prev[i] = (uint16_t)p;
+    *(p ? &h->next[p] : &h->first) = (uint16_t)i;
+    *(c ? &h->prev[c] : &h->last) = (uint16_t)i;
 }
 
 /* After the submit of a frame. The records of changing client arrays that do not fit into the half of their frame go through
@@ -1123,7 +1158,7 @@ static void vol_adapt(struct sgl_xf_frame *x, const struct sgl_backend *be)
             if (h->span[i].end > ring)
                 entry_drop(h, &h->e[0][0] + i);
         if (h->head > ring)
-            h->head = 0;
+            h->head = 0, h->cur = h->first;
     }
     x->vold = now;
     x->vbytes = size;
@@ -1290,8 +1325,7 @@ static size_t idx_stay(struct sgl_ctx *c, const void *ix, size_t n, uint32_t ver
     victim->off = off;
     victim->used = ++h->clock;
     victim->frame = x->serial;
-    h->span[victim - &h->e[0][0]].off = (uint32_t)off;
-    h->span[victim - &h->e[0][0]].end = (uint32_t)(off + n);
+    ring_put(h, victim, off, n);
     return victim->bus;
 }
 
@@ -1528,8 +1562,7 @@ static int make_records_(struct sgl_ctx *c, const struct sgl_xf_call *k, uint32_
                             cvictim->alpha_ok = e->alpha_ok;
                             cvictim->used = ++h->clock;
                             cvictim->frame = x->serial;
-                            h->span[cvictim - &h->e[0][0]].off = (uint32_t)coff;
-                            h->span[cvictim - &h->e[0][0]].end = (uint32_t)(coff + 32u * (size_t)nrec);
+                            ring_put(h, cvictim, coff, 32u * (size_t)nrec);
                             *vaddr = cvictim->bus;
                             h->colors++;
                         } else {
@@ -1627,8 +1660,7 @@ static int make_records_(struct sgl_ctx *c, const struct sgl_xf_call *k, uint32_
                 h->bytes += 32u * (size_t)nrec;
             }
         }
-        h->span[victim - &h->e[0][0]].off = (uint32_t)off;
-        h->span[victim - &h->e[0][0]].end = (uint32_t)(off + 32u * (size_t)nrec);
+        ring_put(h, victim, off, 32u * (size_t)nrec);
         *vaddr = victim->bus;
         data_rewind(x, nb);
     } else {
@@ -1803,7 +1835,8 @@ static int xf_desc(struct sgl_ctx *c, const struct sgl_xf_call *k, uint32_t vadd
     if (ix) {
         size_t nb = (size_t)n * (it == SGPU_XF_IDX_U8 ? 1u : 2u);
         /* the indices of the draw call (not those that mesh_draw made) from a buffer object */
-        io = idx_data(c, ix, nb, ix == k->ix && c->element_buffer ? c->buf[c->element_buffer].version : 0u);
+        io = x->idx_bus ? x->idx_bus   /* they are in rec_mem (mesh_draw) */
+             : idx_data(c, ix, nb, ix == k->ix && c->element_buffer ? c->buf[c->element_buffer].version : 0u);
         if (io == (size_t)-1)
             return SGL_XF_FB_MEM;
     }
@@ -2136,10 +2169,16 @@ static int xf_draw_one(struct sgl_ctx *c, const struct sgl_xf_call *k, int quiet
         memcpy(x->whole_lo, bl, sizeof x->whole_lo);
         memcpy(x->whole_hi, bh, sizeof x->whole_hi);
     }
-    struct box_corners box;
+    struct box_corners own;
+    const struct box_corners *box = &own;
     PROF_T(tb0);
-    box_make(c, bl, bh, &box);
-    const int bc = box_class(c, bl, bh, &box);
+    int bc;
+    if (x->obox_ok && !memcmp(bl, x->obox_lo, sizeof bl) && !memcmp(bh, x->obox_hi, sizeof bh)) {
+        box = &x->obox, bc = x->obox_class;
+    } else {
+        box_make(c, bl, bh, &own);
+        bc = box_class(c, bl, bh, &own);
+    }
     if (bc == BOX_OUT) {
         PROF_ADD(SGL_P_BOX, tb0);
         data_rewind(x, nb0), x->vpos = vp0;
@@ -2147,7 +2186,7 @@ static int xf_draw_one(struct sgl_ctx *c, const struct sgl_xf_call *k, int quiet
         return 1;
     }
     int clip = bc != BOX_IN;
-    x->key = box_key(&box);
+    x->key = box_key(box);
     PROF_ADD(SGL_P_BOX, tb0);
     if (clip && !(x->clip_mode && xf_clip_ok(c)))
         FB(SGL_XF_FB_CLIP);
@@ -2234,6 +2273,7 @@ struct xf_mesh {
     /* the records of the vertices lo .. hi (host memory), for arrays in buffer objects valid for gkey */
     struct rec_key gkey;
     int gvalid;
+    uint32_t gen;              /* a new number each time rec is made (batch_find) */
     uint32_t *rec;
     int32_t (*box)[6];
     uint8_t *cls;              /* LEAF_*: the place of the leaf for the matrix of the last use */
@@ -2249,6 +2289,27 @@ struct xf_mesh {
     struct rec_key shkey;
     int sh_ok;
     unsigned sh_skip;          /* uses without hashes left after the sources changed */
+    /* direct (mesh_direct): the records of all leaves of this use are here in rec_mem, or 0; the leaves in the view at the
+     * last use, of 256 */
+    uint32_t place;
+    unsigned share;
+    /* the clusters (cluster_build), for the records with the number cgen */
+    int32_t wb[6];             /* the box of the whole mesh, valid with gvalid */
+    uint32_t cgen, cseen;      /* cseen: the gen of the last use */
+    int cmove;                 /* clusters of neighbours (1) or of consecutive leaves (0) */
+    unsigned ncl, cmiss, coff; /* cmiss: uses in a row with most records made again; coff: uses without clusters left */
+    struct cluster *cl;
+    unsigned *cleaf;           /* the leaves of the clusters */
+    uint32_t *cvl;             /* the vertices - lo of their records */
+    uint16_t *cix;             /* their indices */
+};
+
+/* Consecutive places of cleaf, cvl and cix. All vertices of the leaves have one record. */
+struct cluster {
+    uint32_t leaf0, nl, v0, nrec, i0, n;   /* n: indices */
+    int32_t box[6];
+    uint16_t key;
+    uint8_t cls;               /* LEAF_* of the box, or CL_MIXED: see the classes of the leaves */
 };
 
 struct sgl_xf_split {
@@ -2260,7 +2321,7 @@ struct sgl_xf_split {
 static void mesh_free(struct xf_mesh *m)
 {
     free(m->ishadow), free(m->g0), free(m->src), free(m->idx), free(m->rec), free(m->box), free(m->cls), free(m->key);
-    free(m->stamp), free(m->loc), free(m->sh);
+    free(m->stamp), free(m->loc), free(m->sh), free(m->cl), free(m->cleaf), free(m->cvl), free(m->cix);
     memset(m, 0, sizeof *m);
 }
 
@@ -2445,6 +2506,18 @@ static int mesh_stable(struct sgl_ctx *c, const struct sgl_xf_call *k, struct xf
     return 0;
 }
 
+/* the box of all leaves */
+static void leaves_box(const struct xf_mesh *m, int32_t b[6])
+{
+    for (int j = 0; j < 3; j++)
+        b[j] = INT32_MAX, b[j + 3] = INT32_MIN;
+    for (unsigned i = 0; i < m->nleaf; i++)
+        for (int j = 0; j < 3; j++) {
+            b[j] = m->box[i][j] < b[j] ? m->box[i][j] : b[j];
+            b[j + 3] = m->box[i][j + 3] > b[j + 3] ? m->box[i][j + 3] : b[j + 3];
+        }
+}
+
 static void mesh_records(struct sgl_ctx *c, const struct sgl_xf_call *k, struct xf_mesh *m, int *patch, uint32_t *now,
                          int stable)
 {
@@ -2457,9 +2530,12 @@ static void mesh_records(struct sgl_ctx *c, const struct sgl_xf_call *k, struct 
     int32_t bl[3], bh[3];
     convert(c, k, m->hi - m->lo + 1u, m->rec, bl, bh, &m->a, &m->a_ok);
     par_run(m->nleaf, LEAF_MIN, leaf_box_part, m);
+    static uint32_t gen;
+    m->gen = ++gen;
     m->gvalid = cacheable;
     if (cacheable)
         m->gkey = key;
+    leaves_box(m, m->wb);
 alpha:
     if (*patch && m->a_ok && !((c->en & SGL_E_LIGHTING) && !(c->xo.flags & SGPU_XF_O_CMAT)))
         m->a = *now >> 24;
@@ -2526,6 +2602,103 @@ static void rec_copy_part(void *arg, unsigned part, uint32_t i0, uint32_t i1)
     }
 }
 
+/* A batch of leaves whose records and indices stay in rec_mem, as one entry of the cache (state bit 7: the records, then the
+ * indices). While the records of the mesh and the leaves in the view stay the same, mesh_draw makes and copies nothing. The
+ * key has the number of the records (gen), the leaves have a copy in the host memory (the shadow of the entry) and are
+ * compared at each use. lo[0] is the number of the indices, lo[1] the number of the records. The first use of a batch makes
+ * no entry, thus the leaves of a moving view do not fill the ring. Returns the entry, or NULL; then *victim is the
+ * entry to use for this batch, or NULL. */
+struct batch_key {
+    struct rec_key key;
+    uint32_t hash;
+};
+
+static struct rec_entry *batch_find(struct sgl_ctx *c, const struct xf_mesh *m, const unsigned *leaf, unsigned nl, int patch,
+                                    uint32_t now, int ex, struct batch_key *b, struct rec_entry **victim)
+{
+    static int on = -1;
+    struct sgl_xf_frame *x = c->xf;
+    const struct sgl_backend *be = c->be;
+    *victim = NULL;
+    if (on < 0) {
+        const char *s = getenv("SGPU_MESH_KEEP");
+        on = !(s && s[0] == '0');
+    }
+    if (!on || !m->gvalid || !be->rec_size || be->rec_bus < SGL_XF_JOB_BYTES)
+        return NULL;
+    if (!x->cache && !(x->cache = calloc(1, sizeof *x->cache)))
+        return NULL;
+    struct sgl_xf_cache *h = x->cache;
+    uint32_t lh = 0x811C9DC5u;
+    for (unsigned i = 0; i < nl; i++)
+        lh = (lh ^ leaf[i]) * 0x9E3779B1u, lh ^= lh >> 15;
+    memset(&b->key, 0, sizeof b->key);
+    b->key.a[0].version = m->gen;
+    b->key.a[0].offset = lh;
+    b->key.lo = nl;
+    b->key.state = 128u | (uint32_t)!!ex | (uint32_t)!!patch << 1;
+    b->key.color[0] = patch ? (int32_t)now : 0;
+    uint32_t hash = rec_hash(&b->key) ^ (uint32_t)b->key.color[0] * 0x9E3779B1u;
+    b->hash = hash ^= hash >> 15;
+    struct rec_entry *set = h->e[hash % REC_SETS], *v = NULL;
+    for (unsigned w = 0; w < REC_WAYS; w++) {
+        struct rec_entry *e = &set[w];
+        if (e->hash == hash && e->bus && !memcmp(&e->key, &b->key, sizeof b->key) &&
+            !memcmp(e->shadow, leaf, nl * sizeof *leaf)) {
+            h->kept++;
+            e->used = ++h->clock;
+            e->frame = x->serial;
+            return e;
+        }
+        if (!entry_used(e)) {
+            if (!v || entry_used(v))
+                v = e;
+        } else if (e->frame < x->pinned && (!v || (entry_used(v) && e->used < v->used))) {
+            v = e;
+        }
+    }
+    uint32_t *sn = &h->seen[hash % REC_SEEN];
+    if (*sn != hash)
+        *sn = hash;
+    else
+        *victim = v;
+    return NULL;
+}
+
+/* rec_mem for the nrec records and n indices of a new batch, or NULL. The caller writes them. */
+static struct rec_entry *batch_new(struct sgl_ctx *c, struct rec_entry *e, const struct batch_key *b, const unsigned *leaf,
+                                   unsigned nl, uint32_t nrec, unsigned n)
+{
+    struct sgl_xf_frame *x = c->xf;
+    struct sgl_xf_cache *h = x->cache;
+    const struct sgl_backend *be = c->be;
+    const size_t bytes = 32u * (size_t)nrec + 2u * (size_t)n;
+    size_t off;
+    uint64_t *leaves = malloc(nl * sizeof *leaf);
+    if (!leaves)
+        return NULL;
+    entry_drop(h, e);
+    if (ring_alloc(h, ring_size(x, be), bytes, x->pinned, &off)) {
+        free(leaves);
+        return NULL;
+    }
+    memcpy(leaves, leaf, nl * sizeof *leaf);
+    memset(e, 0, sizeof *e);
+    e->key = b->key;
+    e->hash = b->hash;
+    e->bus = be->rec_bus + (uint32_t)off;
+    e->off = off;
+    e->shadow = leaves;
+    e->shadow_len = nl * sizeof *leaf;
+    h->shadow_bytes += e->shadow_len;
+    e->lo[0] = (int32_t)n, e->lo[1] = (int32_t)nrec;
+    h->batches++;
+    e->used = ++h->clock;
+    e->frame = x->serial;
+    ring_put(h, e, off, bytes);
+    return e;
+}
+
 /* the leaves leaf[0 .. n - 1] as one draw call of the unit (nrec: an upper limit of its records): 1, or 0. Each vertex
  * of the batch gets one record; with ex 3 records for each triangle, with the alpha of the third vertex. direct: the
  * records come from the arrays (mesh_direct). */
@@ -2537,6 +2710,14 @@ static int mesh_draw(struct sgl_ctx *c, const struct sgl_xf_call *k, struct xf_m
     static uint16_t *ix;
     static uint32_t *vl;
     static size_t cap;
+    struct batch_key bk;
+    struct rec_entry *victim = NULL, *keep = direct ? NULL : batch_find(c, m, leaf, nl, patch, now, ex, &bk, &victim);
+    uint32_t nrec = 0;
+    unsigned n = 0;
+    if (keep) {
+        n = (unsigned)keep->lo[0], nrec = (uint32_t)keep->lo[1];
+        goto made;
+    }
     if (cap < 3u * SPLIT_LEAF * (size_t)nl) {
         size_t nc = 3u * SPLIT_LEAF * (size_t)nl;
         void *p = realloc(ix, nc * sizeof *ix);
@@ -2553,13 +2734,10 @@ static int mesh_draw(struct sgl_ctx *c, const struct sgl_xf_call *k, struct xf_m
         memset(m->stamp, 0, (m->hi - m->lo + 1u) * sizeof *m->stamp);
         m->batch = 1;
     }
-    uint32_t nrec = 0;
-    unsigned n = 0;
     if (direct) {   /* each vertex once, in order */
         for (unsigned i = 0; i < nl; i++)
             nrec += leaf[i] + 1u < m->nleaf ? 3u * SPLIT_LEAF : 3u * (m->ntri - SPLIT_LEAF * leaf[i]);
-        for (; n < nrec; n++)
-            ix[n] = (uint16_t)n;
+        n = nrec;
     }
     for (unsigned i = 0; i < nl && !direct; i++) {
         unsigned i0 = 3u * SPLIT_LEAF * leaf[i], i1 = i0 + 3u * SPLIT_LEAF;
@@ -2585,6 +2763,7 @@ static int mesh_draw(struct sgl_ctx *c, const struct sgl_xf_call *k, struct xf_m
         for (unsigned j = i0; j < i1; j++)
             ix[n++] = at[m->loc[j]];
     }
+made:;
     size_t nb0 = x->nbytes, vp0 = x->vpos, xe = 0;
     int dz = 0;
     if (xf_state(c, k, order, n / 3u, &dz) >= 0)
@@ -2598,9 +2777,20 @@ static int mesh_draw(struct sgl_ctx *c, const struct sgl_xf_call *k, struct xf_m
         return 0;
     size_t bytes = 32u * (size_t)nrec, half = vol_half(x, be);
     uint32_t vaddr, *d;
-    if (direct)   /* other records have a copy in the host memory: they are not a reason for a larger half */
+    if (direct && !m->place)   /* other records have a copy in the host memory: they are not a reason for a larger half */
         x->vwant += (bytes + 63u) & ~(size_t)63u;
-    if (be->rec_bus >= SGL_XF_JOB_BYTES && x->vpos + bytes <= half) {
+    const int have = keep != NULL;
+    if (!have && victim)
+        keep = batch_new(c, victim, &bk, leaf, nl, nrec, n);
+    if (direct && m->place) {
+        d = NULL;   /* the records are made: the leaves are consecutive */
+        vaddr = m->place + 32u * 3u * SPLIT_LEAF * leaf[0];
+    } else if (keep) {
+        d = (uint32_t *)(void *)(be->rec_mem + keep->off);
+        vaddr = keep->bus;
+        if (!have && !ex)
+            memcpy(d + 8u * (size_t)nrec, ix, n * sizeof *ix);
+    } else if (be->rec_bus >= SGL_XF_JOB_BYTES && x->vpos + bytes <= half) {
         size_t off = ring_size(x, be) + x->vhalf * half + x->vpos;
         d = (uint32_t *)(void *)(be->rec_mem + off);
         vaddr = be->rec_bus + (uint32_t)off;
@@ -2612,15 +2802,19 @@ static int mesh_draw(struct sgl_ctx *c, const struct sgl_xf_call *k, struct xf_m
         d = (uint32_t *)(void *)(x->data + ro);
         vaddr = (uint32_t)ro;
     }
-    if (direct) {
+    if (direct && !m->place) {
         struct direct_rec q = { c, k, m, leaf, d };
         par_run(nl, LEAF_MIN, direct_rec_part, &q);
-    } else {
+    } else if (!direct && !have) {
         struct rec_copy q = { d, m->rec, vl, patch, ex, now };
         par_run(nrec, REC_MIN, rec_copy_part, &q);
     }
     x->key = x->band_key;   /* split_bands; else 0: a draw call that the near plane or the guard band cuts is in front */
-    if (xf_desc(c, k, vaddr, nrec, 0, ex ? NULL : ix, ex ? SGPU_XF_IDX_NONE : SGPU_XF_IDX_U16, n, 0, order, m->a, va, xe, dz, clip) >= 0) {
+    x->idx_bus = keep ? vaddr + 32u * nrec : 0u;
+    why = xf_desc(c, k, vaddr, nrec, 0, ex || direct ? NULL : keep ? (const void *)(d + 8u * (size_t)nrec) : ix,
+                  ex || direct ? SGPU_XF_IDX_NONE : SGPU_XF_IDX_U16, n, 0, order, m->a, va, xe, dz, clip);
+    x->idx_bus = 0;
+    if (why >= 0) {
         data_rewind(x, nb0), x->vpos = vp0;
         return 0;
     }
@@ -2698,6 +2892,7 @@ struct direct_box {
     struct leaf_class lq;
     struct sgl_ctx *c;
     const struct sgl_xf_call *k;
+    uint32_t *all;   /* the place of the records of all leaves, or NULL */
     struct {
         unsigned a;
         int a_ok;
@@ -2716,7 +2911,11 @@ static void direct_box_part(void *arg, unsigned part, uint32_t l0, uint32_t l1)
         uint32_t v0 = lv * l, n = 3u * m->ntri - v0;
         unsigned a;
         int a_ok;
-        sgl_xf_box_fast(q->c, q->k->vp, q->k->cp, q->k->lo + v0, n < lv ? n : lv, m->box[l], m->box[l] + 3, &a, &a_ok);
+        if (q->all)
+            sgl_xf_records_fast(q->c, q->k->vp, q->k->np, q->k->cp, q->k->lo + v0, n < lv ? n : lv, q->all + 8u * (size_t)v0,
+                                m->box[l], m->box[l] + 3, &a, &a_ok);
+        else
+            sgl_xf_box_fast(q->c, q->k->vp, q->k->cp, q->k->lo + v0, n < lv ? n : lv, m->box[l], m->box[l] + 3, &a, &a_ok);
         a0 = l == l0 ? a : a0;
         ok &= a_ok && a == a0;
     }
@@ -2737,12 +2936,31 @@ static int mesh_direct(struct sgl_ctx *c, const struct sgl_xf_call *k, struct xf
         (xf_alpha_each(c, k) && !tri_alpha_same(c, k)))
         return 0;
     struct direct_box q = { .lq = { c, m }, .c = c, .k = k };
+    /* Most leaves were in the view at the last use: one pass over the arrays makes the boxes and the records of all leaves.
+     * Else the boxes first, then only the records of the leaves in the view (direct_rec_part). */
+    struct sgl_xf_frame *x = c->xf;
+    const struct sgl_backend *be = c->be;
+    const size_t bytes = 96u * (size_t)m->ntri, half = vol_half(x, be);
+    m->place = 0;
+    if (m->share >= 160u && be->rec_size && be->rec_bus >= SGL_XF_JOB_BYTES) {
+        x->vwant += (bytes + 63u) & ~(size_t)63u;
+        if (x->vpos + bytes <= half) {
+            const size_t off = ring_size(x, be) + x->vhalf * half + x->vpos;
+            q.all = (uint32_t *)(void *)(be->rec_mem + off);
+            m->place = be->rec_bus + (uint32_t)off;
+            x->vpos += (bytes + 63u) & ~(size_t)63u;
+        }
+    }
     unsigned parts = par_run(m->nleaf, LEAF_MIN, direct_box_part, &q);
     m->a = q.r[0].a;
     m->a_ok = q.r[0].a_ok;
     for (unsigned p = 1; p < parts; p++)
         m->a_ok &= q.r[p].a_ok && q.r[p].a == q.r[0].a;
     m->gvalid = 0;   /* the boxes are not those of m->rec */
+    unsigned in = 0;
+    for (unsigned l = 0; l < m->nleaf; l++)
+        in += !(m->cls[l] & LEAF_OUT);
+    m->share = 256u * in / m->nleaf;
     return 1;
 }
 
@@ -2828,6 +3046,336 @@ static int split_bands(struct sgl_ctx *c, const struct sgl_xf_call *k, unsigned 
     return 1 + cpu;
 }
 
+/* ---- clusters: the records and indices of a static mesh stay in rec_mem ---- */
+/* A cluster has up to CL_MOVE or CL_KEEP leaves with their own records and indices, as one entry of the cache (batch_find). The set
+ * of its leaves does not depend on the view, thus the entry stays valid while the view moves: a frame only makes the
+ * descriptors. A cluster outside the view volume takes no descriptor. A cluster that is partly outside gives the unit the
+ * indices of its leaves in the view. Two kinds: a draw call that can change places (xf_front) gets clusters of neighbours
+ * in space, each with its own order and depth key; every other draw call gets clusters of consecutive leaves, thus its
+ * triangles keep their sequence. */
+#define CL_MOVE   16u    /* leaves of a cluster of neighbours */
+#define CL_KEEP   32u    /* leaves of a cluster of consecutive leaves: the largest cluster */
+#define CL_MIXED  0x80u
+#define CL_MISS   3u     /* uses with most records made again, then CL_OFF uses without clusters */
+#define CL_OFF    64u
+
+struct cl_sort {
+    uint32_t code;
+    unsigned leaf;
+};
+
+static int cl_cmp(const void *a, const void *b)
+{
+    const struct cl_sort *p = a, *q = b;
+    return p->code != q->code ? (p->code < q->code ? -1 : 1) : p->leaf < q->leaf ? -1 : p->leaf > q->leaf;
+}
+
+/* 10 bits with two zeros after each one */
+static uint32_t spread3(uint32_t v)
+{
+    v = (v | v << 16) & 0x030000FFu;
+    v = (v | v << 8) & 0x0300F00Fu;
+    v = (v | v << 4) & 0x030C30C3u;
+    return (v | v << 2) & 0x09249249u;
+}
+
+/* limit: the most records of a cluster */
+static int cluster_build(struct xf_mesh *m, int move, uint32_t limit)
+{
+    m->cgen = 0;
+    if (!m->cl) {
+        m->cl = malloc(m->nleaf * sizeof *m->cl);
+        m->cleaf = malloc(m->nleaf * sizeof *m->cleaf);
+        m->cvl = malloc(m->g0[m->nleaf] * sizeof *m->cvl);
+        m->cix = malloc(3u * (size_t)m->ntri * sizeof *m->cix);
+        if (!m->cl || !m->cleaf || !m->cvl || !m->cix) {
+            free(m->cl), free(m->cleaf), free(m->cvl), free(m->cix);
+            m->cl = NULL, m->cleaf = NULL, m->cvl = NULL, m->cix = NULL;
+            return -1;
+        }
+    }
+    for (unsigned l = 0; l < m->nleaf; l++)
+        m->cleaf[l] = l;
+    struct cl_sort *s = move ? malloc(m->nleaf * sizeof *s) : NULL;
+    if (s) {
+        /* the centers of the leaves on a grid of 1024 places for the longest side, in Morton order */
+        double ext = 1.;
+        for (int j = 0; j < 3; j++) {
+            const double e = (double)m->wb[j + 3] - (double)m->wb[j];
+            ext = e > ext ? e : ext;
+        }
+        for (unsigned l = 0; l < m->nleaf; l++) {
+            uint32_t v = 0;
+            for (int j = 0; j < 3; j++) {
+                const double mid = .5 * ((double)m->box[l][j] + (double)m->box[l][j + 3]) - (double)m->wb[j];
+                v |= spread3((uint32_t)(mid * (1023. / ext))) << j;
+            }
+            s[l].code = v, s[l].leaf = l;
+        }
+        qsort(s, m->nleaf, sizeof *s, cl_cmp);
+        for (unsigned l = 0; l < m->nleaf; l++)
+            m->cleaf[l] = s[l].leaf;
+        free(s);
+    }
+    m->cmove = move;
+    m->ncl = 0;
+    uint32_t v0 = 0, i0 = 0;
+    const unsigned most = move ? CL_MOVE : CL_KEEP;
+    for (unsigned a = 0; a < m->nleaf; a += m->cl[m->ncl - 1u].nl) {
+        struct cluster *q = &m->cl[m->ncl++];
+        q->leaf0 = a, q->nl = 0;
+        q->v0 = v0, q->i0 = i0;
+        if (++m->batch > 0xFFFFu) {
+            memset(m->stamp, 0, (m->hi - m->lo + 1u) * sizeof *m->stamp);
+            m->batch = 1;
+        }
+        for (int j = 0; j < 3; j++)
+            q->box[j] = INT32_MAX, q->box[j + 3] = INT32_MIN;
+        uint32_t nrec = 0;
+        for (unsigned i = a; i < m->nleaf && q->nl < most; i++, q->nl++) {
+            const unsigned l = m->cleaf[i];
+            if (nrec + m->g0[l + 1u] - m->g0[l] > limit)
+                break;
+            const unsigned t1 = (l + 1u) * SPLIT_LEAF < m->ntri ? (l + 1u) * SPLIT_LEAF : m->ntri;
+            for (unsigned j = 3u * SPLIT_LEAF * l; j < 3u * t1; j++) {
+                const uint32_t v = m->idx[j], bt = m->batch << 16;
+                if ((m->stamp[v] ^ bt) >> 16) {
+                    m->stamp[v] = bt | nrec++;
+                    m->cvl[v0++] = v;
+                }
+                m->cix[i0++] = (uint16_t)m->stamp[v];
+            }
+            for (int j = 0; j < 3; j++) {
+                q->box[j] = m->box[l][j] < q->box[j] ? m->box[l][j] : q->box[j];
+                q->box[j + 3] = m->box[l][j + 3] > q->box[j + 3] ? m->box[l][j + 3] : q->box[j + 3];
+            }
+        }
+        q->nrec = nrec, q->n = i0 - q->i0;
+    }
+    m->cgen = m->gen;
+    return 0;
+}
+
+static void cluster_class_part(void *arg, unsigned part, uint32_t c0, uint32_t c1)
+{
+    const struct leaf_class *a = arg;
+    struct xf_mesh *m = a->m;
+    (void)part;
+    for (unsigned i = c0; i < c1; i++) {
+        struct cluster *q = &m->cl[i];
+        struct box_corners box;
+        box_make(a->c, q->box, q->box + 3, &box);
+        const int bc = box_class(a->c, q->box, q->box + 3, &box);
+        if (bc == BOX_OUT) {
+            q->cls = LEAF_OUT;
+            continue;
+        }
+        q->key = box_key(&box);
+        if (bc == BOX_IN && xf_range_ok(a->c, q->box, q->box + 3)) {
+            q->cls = LEAF_OK | LEAF_RANGE;
+            continue;
+        }
+        q->cls = CL_MIXED | (xf_range_ok(a->c, q->box, q->box + 3) ? 0u : LEAF_RANGE);   /* LEAF_RANGE: not in the range */
+        for (unsigned j = 0; j < q->nl; j++) {
+            const unsigned l = m->cleaf[q->leaf0 + j];
+            const int32_t *b = m->box[l];
+            box_make(a->c, b, b + 3, &box);
+            const int lc = box_class(a->c, b, b + 3, &box);
+            m->cls[l] = (uint8_t)(lc == BOX_OUT ? LEAF_OUT
+                                                : (lc == BOX_IN ? LEAF_OK : 0u) | (xf_range_ok(a->c, b, b + 3) ? LEAF_RANGE : 0u));
+        }
+    }
+}
+
+/* the leaves i0 .. i1 - 1 of cluster q in the view (skip: without those outside) as one draw call of the unit: 1, or 0.
+ * *made counts the records that had to be written. */
+static int cluster_draw(struct sgl_ctx *c, const struct sgl_xf_call *k, struct xf_mesh *m, const struct cluster *q, unsigned i0,
+                        unsigned i1, int skip, uint32_t order, int patch, uint32_t now, int va, int clip, uint32_t *made)
+{
+    struct sgl_xf_frame *x = c->xf;
+    const struct sgl_backend *be = c->be;
+    const unsigned *leaf = m->cleaf + q->leaf0;
+    uint16_t some[3u * SPLIT_LEAF * CL_KEEP];
+    const uint16_t *ix = m->cix + q->i0;
+    unsigned at = 0, n = 0;
+    /* a leaf has 3 SPLIT_LEAF indices, the last leaf of the mesh can have less */
+#define LEAF_N(l) (3u * ((l) + 1u < m->nleaf ? SPLIT_LEAF : m->ntri - SPLIT_LEAF * (l)))
+    for (unsigned i = 0; i < i0; i++)
+        at += LEAF_N(leaf[i]);
+    if (skip) {
+        for (unsigned i = i0, a = at; i < i1; i++) {
+            const unsigned ln = LEAF_N(leaf[i]);
+            if (!(m->cls[leaf[i]] & LEAF_OUT))
+                memcpy(some + n, ix + a, ln * sizeof *ix), n += ln;
+            a += ln;
+        }
+    } else {
+        for (unsigned i = i0; i < i1; i++)
+            n += LEAF_N(leaf[i]);
+    }
+#undef LEAF_N
+    const size_t nb0 = x->nbytes, vp0 = x->vpos;
+    size_t xe = 0;
+    int dz = 0;
+    if (xf_state(c, k, order, n / 3u, &dz) >= 0)
+        return 0;
+    int why = xf_room(c, k, q->nrec, n, n / 3u, &xe);
+    if (why == XF_DROP) {
+        x->dropped++;
+        return 1;
+    }
+    if (why >= 0)
+        return 0;
+    struct batch_key bk;
+    struct rec_entry *victim = NULL, *keep = batch_find(c, m, leaf, q->nl, patch, now, 0, &bk, &victim);
+    const size_t bytes = 32u * (size_t)q->nrec, half = vol_half(x, be);
+    uint32_t vaddr, *d = NULL;
+    if (keep) {
+        vaddr = keep->bus;
+    } else {
+        *made += q->nrec;
+        if (victim)
+            keep = batch_new(c, victim, &bk, leaf, q->nl, q->nrec, q->n);
+        if (keep) {
+            d = (uint32_t *)(void *)(be->rec_mem + keep->off);
+            vaddr = keep->bus;
+            memcpy(d + 8u * (size_t)q->nrec, ix, q->n * sizeof *ix);
+        } else if (be->rec_bus >= SGL_XF_JOB_BYTES && x->vpos + bytes <= half) {
+            const size_t off = ring_size(x, be) + x->vhalf * half + x->vpos;
+            d = (uint32_t *)(void *)(be->rec_mem + off);
+            vaddr = be->rec_bus + (uint32_t)off;
+            x->vpos += (bytes + 63u) & ~(size_t)63u;
+        } else {
+            const size_t ro = data_alloc(x, bytes, 64);
+            if (ro == (size_t)-1)
+                return 0;
+            d = (uint32_t *)(void *)(x->data + ro);
+            vaddr = (uint32_t)ro;
+        }
+        struct rec_copy r = { d, m->rec, m->cvl + q->v0, patch, 0, now };
+        par_run(q->nrec, REC_MIN, rec_copy_part, &r);
+    }
+    x->key = m->cmove ? q->key : 0u;
+    x->idx_bus = keep && !skip ? keep->bus + 32u * q->nrec + 2u * at : 0u;
+    why = xf_desc(c, k, vaddr, q->nrec, 0, skip ? some : ix + at, SGPU_XF_IDX_U16, n, 0, order, m->a, va, xe, dz, clip);
+    x->idx_bus = 0;
+    if (why >= 0) {
+        data_rewind(x, nb0), x->vpos = vp0;
+        return 0;
+    }
+    x->hidden |= q->cls != (LEAF_OK | LEAF_RANGE);
+    x->tris += n / 3u;
+    return 1;
+}
+
+/* Draws a mesh in clusters. 0: nothing done. 1: the runs are in x->run, all of the unit. 2: a part is for the software path. */
+static int split_clusters(struct sgl_ctx *c, const struct sgl_xf_call *k, unsigned ntri, struct xf_mesh *m, int patch,
+                          uint32_t now, int va, uint32_t *order)
+{
+    struct sgl_xf_frame *x = c->xf;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("SGPU_CLUSTERS");
+        on = !(e && e[0] == '0');
+    }
+    if (!on || !m->gvalid || x->hw.vstore_log2 < 10 || !c->be->rec_size || c->be->rec_bus < SGL_XF_JOB_BYTES)
+        return 0;
+    if (m->cseen != m->gen) {   /* the first use of these records */
+        m->cseen = m->gen;
+        return 0;
+    }
+    if (m->coff) {
+        m->coff--;
+        return 0;
+    }
+    const int move = x->front && x->bands && k->run && !k->per_prim;
+    if ((m->cgen != m->gen || m->cmove != move) && cluster_build(m, move, 1u << x->hw.vstore_log2))
+        return 0;
+    const int clip_ok = xf_clip_ok(c);
+    struct leaf_class lq = { c, m };
+    par_run(m->ncl, LEAF_MIN, cluster_class_part, &lq);
+    for (unsigned i = 0; i < m->ncl; i++)
+        if (m->cl[i].cls & CL_MIXED)
+            for (unsigned j = 0; j < m->cl[i].nl; j++) {
+                const unsigned cls = m->cls[m->cleaf[m->cl[i].leaf0 + j]];
+                if ((m->cl[i].cls & LEAF_RANGE) ||
+                    (!(cls & LEAF_OUT) && (!(cls & LEAF_RANGE) || (!(cls & LEAF_OK) && !clip_ok))))
+                    return 0;   /* a leaf for the software path */
+            }
+    uint32_t made = 0, used = 0;
+    int last_hw = 0, cpu = 0, any = 0;
+    for (unsigned i = 0; i < m->ncl; i++) {
+        const struct cluster *q = &m->cl[i];
+        const unsigned *leaf = m->cleaf + q->leaf0;
+        const int mixed = q->cls == CL_MIXED;
+        for (unsigned a = 0, b; a < q->nl; a = b) {   /* the runs of leaves in the view; b: the end of this one */
+            unsigned out = 0, end = a;
+            int hw = 1, clip = 0;
+            b = q->nl;
+            if (q->cls == LEAF_OUT) {
+                end = a;
+            } else if (!mixed) {
+                end = b;
+            } else {
+                while (a < q->nl && (m->cls[leaf[a]] & LEAF_OUT)) {
+                    if (c->xf_compare || cpu)
+                        run_add(x, leaf[a] * SPLIT_LEAF,
+                                (leaf[a] + 1u) * SPLIT_LEAF < ntri ? (leaf[a] + 1u) * SPLIT_LEAF : ntri, 1, *order);
+                    a++;
+                }
+                for (b = end = a; b < q->nl; b++) {
+                    if (!(m->cls[leaf[b]] & LEAF_OUT)) {
+                        out += b - end;   /* leaves outside between two in the view */
+                        end = b + 1u;
+                        clip |= !(m->cls[leaf[b]] & LEAF_OK);
+                    } else if (k->per_prim) {
+                        break;   /* the order of a triangle is the base plus its number in the descriptor */
+                    }
+                }
+                if (a == q->nl)
+                    break;
+            }
+            if (end > a) {
+                if (m->cmove && any)
+                    (*order)++;
+                any = 1;
+                hw = cluster_draw(c, k, m, q, a, end, out != 0, k->per_prim ? k->order + leaf[a] * SPLIT_LEAF : *order, patch, now,
+                                  va, clip, &made);
+                used += q->nrec;
+                *(hw ? &x->split_mem->unit : &x->split_mem->cpu) += (end - a - out) * SPLIT_LEAF;
+            }
+            if (!hw) {
+                if (!cpu && !c->xf_compare) {   /* the runs before this one: all of the unit */
+                    for (unsigned j = 0; j < q->leaf0 + a; j++) {
+                        const unsigned l = m->cleaf[j];
+                        run_add(x, l * SPLIT_LEAF, (l + 1u) * SPLIT_LEAF < ntri ? (l + 1u) * SPLIT_LEAF : ntri, 1, *order);
+                    }
+                }
+                if (last_hw && !k->per_prim && !m->cmove)
+                    (*order)++;
+                cpu = 1;
+            }
+            if (end > a)
+                last_hw = hw;
+            if (c->xf_compare || cpu)
+                for (unsigned j = a; j < b; j++) {
+                    const unsigned l = leaf[j];
+                    run_add(x, l * SPLIT_LEAF, (l + 1u) * SPLIT_LEAF < ntri ? (l + 1u) * SPLIT_LEAF : ntri,
+                            hw || q->cls == LEAF_OUT || (mixed && (m->cls[l] & LEAF_OUT)), *order);
+                }
+        }
+    }
+    if (!c->xf_compare && !cpu)
+        run_add(x, 0, ntri, 1, *order);
+    if (2u * made > used) {
+        if (++m->cmiss >= CL_MISS)
+            m->cmiss = 0, m->coff = CL_OFF;
+    } else {
+        m->cmiss = 0;
+    }
+    return 1 + cpu;
+}
+
 /* Draws the leaves of a draw call that the unit can draw. 0: nothing done. 1: no triangle for the software path.
  * 2: the runs are in x->run. */
 static int xf_split(struct sgl_ctx *c, const struct sgl_xf_call *k, unsigned ntri, struct xf_mesh *m)
@@ -2875,13 +3423,17 @@ static int xf_split(struct sgl_ctx *c, const struct sgl_xf_call *k, unsigned ntr
     x->nrun = 0;
     struct leaf_class lq = { c, m };
     PROF_T(pc0);
-    if (!direct)
+    int done = 0;
+    if (!direct && !ex && !x->ucp.on)
+        done = split_clusters(c, k, ntri, m, patch, now, va, &order);
+    if (!direct && !done)
         par_run(m->nleaf, LEAF_MIN, leaf_class_part, &lq);
     PROF_ADD(SGL_P_MCLS, pc0);
     /* A batch: leaves of the unit with the same order. A leaf outside makes no entries, thus it does not end a batch
      * (with one order for each triangle it does: the order of the unit is the base plus the triangle number). */
-    unsigned l = 0;
-    if (x->bands && !direct) {
+    unsigned l = done ? m->nleaf : 0u;
+    cpu = done == 2;
+    if (x->bands && !direct && !done) {
         const int b = split_bands(c, k, ntri, m, patch, now, va, ex, &order);
         if (b)
             l = m->nleaf, cpu = b == 2;
@@ -2893,7 +3445,7 @@ static int xf_split(struct sgl_ctx *c, const struct sgl_xf_call *k, unsigned ntr
         int lclip = 0;  /* a leaf of the batch needs the clip list */
         for (; e < m->nleaf; e++) {
             if (m->cls[e] & LEAF_OUT) {
-                if (nl && k->per_prim)
+                if (nl && (k->per_prim || (direct && m->place)))
                     break;
                 continue;
             }
@@ -2948,14 +3500,10 @@ static int xf_split(struct sgl_ctx *c, const struct sgl_xf_call *k, unsigned ntr
     }
     sp->draws++;
     /* the next use is cut at once, unless the whole draw call is inside now */
-    int32_t wb[6] = { INT32_MAX, INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN, INT32_MIN };
-    for (unsigned i = 0; i < m->nleaf; i++)
-        for (int j = 0; j < 3; j++) {
-            wb[j] = m->box[i][j] < wb[j] ? m->box[i][j] : wb[j];
-            wb[j + 3] = m->box[i][j + 3] > wb[j + 3] ? m->box[i][j + 3] : wb[j + 3];
-        }
+    if (direct)   /* else mesh_records has made it */
+        leaves_box(m, m->wb);
     struct box_corners whole;
-    box_make(c, wb, wb + 3, &whole);
+    box_make(c, m->wb, m->wb + 3, &whole);
     m->clip = !box_ok(c, &whole);
     x->last_order = order;
     if (cpu) {   /* a fall back of a part of the draw call */
@@ -2970,12 +3518,15 @@ static int xf_draw_parts(struct sgl_ctx *c, const struct sgl_xf_call *k);
 /* 1: the box lo .. hi of the positions (16.16) is outside the view (the draw call makes no entries) */
 int sgl_xf_outside(struct sgl_ctx *c, const int32_t lo[3], const int32_t hi[3])
 {
-    struct box_corners box;
+    struct sgl_xf_frame *x = c->xf;
     PROF_T(tb0);
-    box_make(c, lo, hi, &box);
-    int r = box_class(c, lo, hi, &box) == BOX_OUT;
+    box_make(c, lo, hi, &x->obox);
+    x->obox_class = box_class(c, lo, hi, &x->obox);
+    x->obox_ok = 1;
+    memcpy(x->obox_lo, lo, sizeof x->obox_lo), memcpy(x->obox_hi, hi, sizeof x->obox_hi);
+    const int r = x->obox_class == BOX_OUT;
     PROF_ADD(SGL_P_BOX, tb0);
-    c->xf->draws += (unsigned)r;
+    x->draws += (unsigned)r;
     return r;
 }
 
@@ -3308,6 +3859,7 @@ static void xf_weave(struct sgl_xf_frame *x, const struct sgl_frame *f, size_t u
     size_t s = 0, head = 0, room = 0, nseg = 0;
     unsigned before = 0;
     for (size_t u = 0; u < n;) {
+        __builtin_prefetch(&l[u + 24u]);   /* the list is larger than the caches */
         const unsigned o = sgpu_order(&l[u]), k = sgpu_units(&l[u]);
         if (o < before)
             goto end;
@@ -3676,6 +4228,8 @@ struct hs_priv {
     size_t nref, cref;
     unsigned long long ref_checked;
     unsigned ref_changed;
+    unsigned refused;           /* frames without a list: larger than the list buffer (SGPU_LIST_MIB) */
+    FILE *hash;                 /* SGPU_LIST_HASH */
 };
 
 static uint32_t hs_hash(const uint8_t *p, size_t n)
@@ -3752,6 +4306,8 @@ static int hs_init(struct sgl_backend *b, unsigned *w, unsigned *h, uint32_t *ca
     uint32_t c2 = s && *s ? (uint32_t)strtoul(s, NULL, 0) : sgpu_xf_caps2(&d);
     sgpu_xf_hw_from_caps2(c2, &p->hw);
     p->dump = getenv("SGPU_XF_DUMP");
+    s = getenv("SGPU_LIST_HASH");
+    p->hash = s && *s ? fopen(s, "w") : NULL;
     p->buf = p->dump ? 4u << 20 : 16u << 20;
     s = getenv("SGPU_LIST_MIB");
     if (s && *s) {
@@ -3863,6 +4419,33 @@ static void hwsim_dump(struct hs_priv *p, const struct sgl_frame *f, const uint8
             nw, nx, n);
 }
 
+/* SGPU_LIST_HASH=<file>: a line for each frame, to compare two versions of the driver (tools/list-compare.sh): the units, a
+ * hash of the sorted list and a hash of the set of its entries, which does not change with their sequence and orders. The
+ * triangles in the packed form of sgpu_list_pack, as in sgl_xf_compare: it has no values that the hardware does not use. */
+static void hs_list_hash(struct hs_priv *p, unsigned frame, size_t n)
+{
+    uint64_t list = 14695981039346656037ull, set = 0;
+    struct sgpu_entry *e = malloc((n + SGPU_TRI_MAX_UNITS) * sizeof *e);
+    if (!e)
+        return;   /* a missing line is an error for the script */
+    n = sgpu_list_pack(e, p->dst, n);
+    for (size_t i = 0; i < n;) {
+        const size_t u = sgpu_units(&e[i]);
+        uint64_t h = 14695981039346656037ull;
+        for (size_t j = i; j < i + u && j < n; j++)
+            for (int k = 0; k < 4; k++) {
+                const uint32_t w = e[j].w[k];
+                list = (list ^ w) * 1099511628211ull;
+                h = (h ^ (j == i && k == 1 ? w & 0xFFFFu : w)) * 1099511628211ull;   /* without the order */
+            }
+        h = (h ^ h >> 31) * 0x9E3779B97F4A7C15ull;
+        set += h ^ h >> 29;
+        i += u;
+    }
+    fprintf(p->hash, "%u %zu %016llx %016llx\n", frame, n, (unsigned long long)list, (unsigned long long)set);
+    free(e);
+}
+
 static int hs_submit(struct sgl_backend *b, const struct sgl_frame *f, struct sgpu_frame_stats *st)
 {
     struct hs_priv *p = b->priv;
@@ -3872,8 +4455,10 @@ static int hs_submit(struct sgl_backend *b, const struct sgl_frame *f, struct sg
     memset(p->mem, 0, HS_BUF + HS_XF);
     struct sgpu_entry *u = (struct sgpu_entry *)(void *)p->mem;
     struct sgl_xf_frame *x = f->xf;
-    if (f->units + 2 > HS_UNITS || !sgl_xf_fits(f, HS_UNITS))
+    if (f->units + 2 > HS_UNITS || !sgl_xf_fits(f, HS_UNITS)) {
+        p->refused++;
         return -1;
+    }
     uint32_t src = HS_BASE, dst = HS_BASE + HS_BUF + HS_XF, len = HS_UNITS - 1u;
     struct sgpu_vbank vb[SGPU_VB_BANKS];
     memset(vb, 0, sizeof vb);
@@ -3901,8 +4486,8 @@ static int hs_submit(struct sgl_backend *b, const struct sgl_frame *f, struct sg
         sgpu_xf_job_clip(&p->hw, &m, job, src + 16u * (uint32_t)cpu, len - (uint32_t)cpu, HS_BASE + HS_BUF + cl, cmax,
                          p->work, &js);
         hard = m.bad + js.err + js.idx_bad + js.lost + js.s.ovf_in + js.s.ovf_mat;
-        if (!x->clip_tris)   /* no draw call with the clip list: all vertices are valid */
-            hard += js.s.clip + js.s.bad_w + js.s.bad_near + js.s.bad_guard + js.s.far_clamp;
+        if (!x->clip_tris)   /* no draw call with the clip list: all vertices that a triangle uses are valid */
+            hard += js.s.clip + (x->hidden ? 0u : js.s.bad_w + js.s.bad_near + js.s.bad_guard + js.s.far_clamp);
         if (js.s.clip != js.clips || js.clips > x->clip_tris)
             hard++;
         p->clips += js.clips;
@@ -3947,6 +4532,8 @@ static int hs_submit(struct sgl_backend *b, const struct sgl_frame *f, struct sg
                                      p->caps | (b->raster_caps3 & SGPU_CAPS3_PACK_TRI ? SGPU_CAPS_PACK_TRI : 0u), 0, &info, &ix);
     p->pass3 += info.passes == 3u;
     p->frames++;
+    if (p->hash)
+        hs_list_hash(p, f->frame, n);
     int cmp = sgl_xf_compare(f, p->dst, n, p->H, x && x->tie ? "hwsim (tie)" : "hwsim");
     if (hard)
         p->differ++;
@@ -3986,9 +4573,13 @@ static void hs_term(struct sgl_backend *b)
     for (int i = 0; i < SGL_XF_FB_N; i++)
         if (p->fb[i])
             fprintf(stderr, ", fall back %s %lu", nm[i], p->fb[i]);
+    if (p->refused)
+        fprintf(stderr, ", %u FRAMES WITHOUT A LIST (SGPU_LIST_MIB)", p->refused);
     if (p->ref_checked)
         fprintf(stderr, ", overlap: %llu record ranges checked, %u changed", p->ref_checked, p->ref_changed);
     fprintf(stderr, "\n");
+    if (p->hash)
+        fclose(p->hash);
     free(p->ref);
     free(p->mem);
     free(p->dst);

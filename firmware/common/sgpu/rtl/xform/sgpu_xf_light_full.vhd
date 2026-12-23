@@ -39,12 +39,20 @@
 --   tag).
 --   G_LQUEUE (needs G_LFAST): the steps of consecutive vertices overlap. Each
 --   step of G starts for a light when its input is written (h_rdy, qs_rdy,
---   qp_rdy), not after the last light, and G is free after the pow requests.
+--   qp_rdy), not after the last light.
 --   T starts after the pow results (t_pend), while G works on the next
---   vertex. The starts of the divisions are a process of their own (D), thus
+--   vertex. The pow requests are a process of their own (P): G takes the next
+--   vertex after the last n . h, and the q values have two contexts (p_open
+--   vertices are between the start of G and the end of P, at most 2). The
+--   context runs with the tag of the lanes. The starts of the divisions are a process of their own (D), thus
 --   A is free after the product k2 len^2. Two vertices can
 --   be between the end of G_NW and the end of T (tail_c), thus the values
 --   for T (x, spot, pow, att) have two contexts; the results have four.
+--   The normalization N of P - p of the next vertex runs while G works on
+--   the vertex before (from its second round of G_H on): a start is possible
+--   as soon as G has taken the vertex before (n_have). p_i and n_i stay up to
+--   the next start, thus N reads p_i without a copy, and n_r takes n_i when G
+--   starts.
 -------------------------------------------------------------------------------
 -- Copyright (c) 2026 by OHRZ
 -------------------------------------------------------------------------------
@@ -54,6 +62,7 @@ use ieee.numeric_std.all;
 
 library work;
 use work.sgpu_xf_pkg.all;
+use work.sgpu_xf_recip_pkg.all;
 
 entity sgpu_xf_light_full is
   generic (
@@ -125,14 +134,14 @@ architecture rtl of sgpu_xf_light_full is
   signal cut_q   : std_logic_vector(15 downto 0);
 
   constant C_CW : natural := boolean'pos(G_LPIPE) + boolean'pos(G_LQUEUE);   -- bits of the result contexts
-  constant C_PW : natural := boolean'pos(G_LQUEUE);                          -- bits of the contexts of the values for T
+  constant C_PW : natural := 2 * boolean'pos(G_LQUEUE);                          -- bits of the contexts of the values for T
   signal ctx  : unsigned(1 downto 0) := "11";           -- context of the last start (bits C_CW-1 .. 0)
   signal gp, tp, pp : unsigned(C_PW-1 downto 0);        -- value context of G, T and of the pow results
   signal wctx, rctx : unsigned(C_CW-1 downto 0);
   type side_arr is array (0 to 2**C_CW-1) of std_logic_vector(0 to 7);
   signal dposc, dnegc : side_arr := (others => (others => '0'));
   signal ci   : natural range 0 to 2**C_CW-1;
-  signal gi, ti : natural range 0 to C_PW;              -- gp, tp
+  signal gi, ti : natural range 0 to 2**C_PW-1;              -- gp, tp
   signal dpos, dneg : std_logic_vector(0 to 7);
   -- geometry
   type g_t is (G_IDLE, G_N, G_NW, G_H, G_HW, G_D, G_DW, G_P, G_PW, G_AW, G_F, G_FW, G_Y, G_YW);
@@ -166,17 +175,28 @@ architecture rtl of sgpu_xf_light_full is
 
   -- lanes: tag kind (00 n.u, 01 u.S, 10 n.h), last, k
   signal lv    : std_logic := '0';
-  signal ltag  : std_logic_vector(5 downto 0) := (others => '0');
+  signal ltag  : std_logic_vector(7 downto 0) := (others => '0');   -- 7:6 context
   signal la, lb : s18_arr := (others => (others => '0'));
   signal rv    : std_logic_vector(0 to 2);
-  type rtag_arr is array (0 to 2) of std_logic_vector(5 downto 0);
+  type rtag_arr is array (0 to 2) of std_logic_vector(7 downto 0);
   signal rtag  : rtag_arr;
   signal rp    : s36_arr;
   signal s1_v, s2_v : std_logic := '0';
-  signal s1_t, s2_t : std_logic_vector(5 downto 0) := (others => '0');
+  signal s1_t, s2_t : std_logic_vector(7 downto 0) := (others => '0');
+  signal s1_c  : natural range 0 to 2**C_CW-1;           -- the contexts of s1_t, s2_t and of px
+  signal s2_c  : natural range 0 to 2**C_PW-1;
+  signal pc    : unsigned(1 downto 0) := "00";
+  constant C_QW : natural := boolean'pos(G_LQUEUE);      -- bits of the context of the q values
+  -- G_LQUEUE: P, the pow requests: light, round (specular), vertex, vertices from the start of G to the end of P
+  signal p_k   : k_t := (others => '0');
+  signal p_nx  : k_t;
+  signal p_ph  : std_logic := '0';
+  signal p_x   : unsigned(1 downto 0) := "00";
+  signal p_open : natural range 0 to 2 := 0;
+  signal q_ra  : k_t;
   signal s1    : signed(37 downto 0) := (others => '0');
   signal s2    : signed(37 downto 0) := (others => '0');
-  type pside_arr is array (0 to C_PW) of std_logic_vector(0 to 7);
+  type pside_arr is array (0 to 2**C_PW-1) of std_logic_vector(0 to 7);
   signal spot0 : pside_arr := (others => (others => '0'));
   signal us_done, nh_done : std_logic := '0';
   signal x_we, qs_we, qp_we : std_logic := '0';
@@ -195,6 +215,8 @@ architecture rtl of sgpu_xf_light_full is
   constant pow_q_en : std_logic := f_sl(G_LQUEUE);   -- G_LQUEUE: each result of this unit counts (no lock)
   signal sp_we, sv_we : std_logic;
   signal sp_q, sv_q : std_logic_vector(14 downto 0);
+  signal sp_d, sv_d : std_logic_vector(14 downto 0);
+  signal w_side, w_out : std_logic_vector(0 to 7);
 
   -- factor multiplier: tag kind (00 f, 01 y, 10 s), last, k
   signal fv    : std_logic := '0';
@@ -224,16 +246,16 @@ architecture rtl of sgpu_xf_light_full is
   signal ak  : k_t := (others => '0');
   signal att_go, att_done : std_logic := '0';
   signal wv    : std_logic := '0';
-  signal wtag  : std_logic_vector(6 downto 0) := (others => '0');   -- context (G_LQUEUE), kind (00 sq, 01 k1, 10 k2), last, k
+  signal wtag  : std_logic_vector(7 downto 0) := (others => '0');   -- context (G_LQUEUE), kind (00 sq, 01 k1, 10 k2), last, k
   signal wa    : signed(33 downto 0) := (others => '0');
   signal wb    : signed(51 downto 0) := (others => '0');
   signal wr_v  : std_logic;
-  signal wr_t  : std_logic_vector(6 downto 0);
+  signal wr_t  : std_logic_vector(7 downto 0);
   signal wr_p  : signed(85 downto 0);
   signal w1_v, w2_v : std_logic := '0';
-  signal w1_t, w2_t : std_logic_vector(6 downto 0) := (others => '0');
+  signal w1_t, w2_t : std_logic_vector(7 downto 0) := (others => '0');
   signal wp    : unsigned(C_PW-1 downto 0);                           -- the context of w2_t
-  signal wi    : natural range 0 to C_PW;
+  signal wi    : natural range 0 to 2**C_PW-1;
   signal dk    : k_t;                                                 -- the light of the dispatch of den
   signal w1    : unsigned(85 downto 0) := (others => '0');
   signal w2    : unsigned(50 downto 0) := (others => '0');
@@ -260,15 +282,29 @@ architecture rtl of sgpu_xf_light_full is
   type ke_arr is array (0 to C_NE-1) of k_t;
   type atte_arr is array (0 to C_NE-1) of std_logic_vector(24 downto 0);
   type esel_arr is array (0 to 7) of natural range 0 to C_NE-1;
-  type pesel_arr is array (0 to C_PW) of esel_arr;
+  type pesel_arr is array (0 to 2**C_PW-1) of esel_arr;
   signal e_go, e_free, e_we : std_logic_vector(0 to C_NE-1) := (others => '0');
   signal e_quiet : std_logic_vector(0 to C_NE-1) := (others => '1');
   signal e_den : unsigned(44 downto 0) := (others => '0');
+  signal e_bl  : unsigned(5 downto 0) := (others => '0');            -- bit length of e_den
+  signal e_sat : std_logic := '0';                                   -- e_den <= 65536
+  signal e_dn  : unsigned(44 downto 0);
+  signal e_wn  : unsigned(43 downto 0);
+  signal e_m   : unsigned(3 downto 0);
+  function f_bitlen(v : unsigned) return unsigned is
+    variable n : natural := 0;
+  begin
+    for i in 0 to v'length - 1 loop
+      if v(i) = '1' then n := i + 1; end if;
+    end loop;
+    return to_unsigned(n, 6);
+  end function f_bitlen;
   signal e_k   : k_t := (others => '0');
   signal e_wk  : ke_arr := (others => (others => '0'));
   signal e_d   : atte_arr := (others => (others => '0'));
   signal e_q   : atte_arr;
   signal esel  : pesel_arr := (others => (others => 0));   -- the division unit of light k
+  signal tk_e  : natural range 0 to C_NE-1 := 0;                     -- the division unit of light tk (a request of f)
   signal e_q_g : std_logic_vector(24 downto 0);
   -- G_LFAST: den of light k is known (k2_rdy), att of light k is written (att_rdy), f of light k is written (f_rdy)
   signal f_rdy : std_logic_vector(0 to 7) := (others => '0');
@@ -280,26 +316,30 @@ architecture rtl of sgpu_xf_light_full is
   signal tctx   : unsigned(1 downto 0) := "11";
   -- G_LQUEUE: h, q of the spot, q of n . h, len^2 of light k are written; the first norm result of a vertex; the
   -- vertices between G_NW and the end of T; a vertex waits for T; contexts of A and of the pow results
-  signal h_rdy, qs_rdy, qp_rdy, sq_rdy : std_logic_vector(0 to 7) := (others => '0');
+  signal h_rdy, sq_rdy : std_logic_vector(0 to 7) := (others => '0');
+  type qrdy_arr is array (0 to 1) of std_logic_vector(0 to 7);
+  signal qs_rdy, qp_rdy : qrdy_arr := (others => (others => '0'));
   signal n_first : std_logic := '0';
-  signal tail_c  : natural range 0 to 2 := 0;
-  signal t_pend  : std_logic := '0';
-  signal actx, pctx : std_logic := '0';
+  -- N: a vertex waits for G, its normals are issued (n_run), their light (n_k)
+  signal n_have, n_run, n_iss : std_logic := '0';
+  signal n_k, n_knx : k_t := (others => '0');
+  signal tail_c  : natural range 0 to 3 := 0;
+  signal t_pend  : natural range 0 to 3 := 0;
+  signal actx, pctx : unsigned(1 downto 0) := "00";
   -- G_LQUEUE: D, the dispatch of den: one light each 4 clocks or more, its light and context
   type d_t is (D_IDLE, D_SEL, D_1, D_2, D_3);
   signal d      : d_t := D_IDLE;
-  signal d_pend : std_logic := '0';
+  signal d_pend : natural range 0 to 3 := 0;
   signal d_k    : k_t := (others => '0');
-  signal dctx   : std_logic := '1';
+  signal dctx   : unsigned(1 downto 0) := "11";
   signal dp     : unsigned(C_PW-1 downto 0);
-  signal di     : natural range 0 to C_PW;
+  signal di     : natural range 0 to 2**C_PW-1;
   type kp_arr is array (0 to C_NE-1) of unsigned(C_PW-1 downto 0);
   signal e_p    : unsigned(C_PW-1 downto 0) := (others => '0');
   signal e_wp   : kp_arr := (others => (others => '0'));
   signal tk, t_fk, t_yk, tra : k_t := (others => '0');
   signal t_kind : natural range 0 to 3 := 0;
   signal t_last, t_ysub, t_fdone, t_ydone : std_logic := '0';
-  signal tdpos, tdneg : std_logic_vector(0 to 7);
 
   -- the lowest light of m above k (k + 1 without one)
   function f_after(m : std_logic_vector(0 to 7); k : k_t) return k_t is
@@ -345,6 +385,7 @@ begin
     gk_nx    <= f_after(fm, gk);
     ak_nx    <= f_after(fm, ak);
     pw_nx    <= f_after(fm, pw_k);
+    p_nx     <= f_after(fm, p_k);
     pow_done <= pow_done_i and pow_own_i;
   else generate
     fm       <= (others => '1');
@@ -352,11 +393,15 @@ begin
     gk_nx    <= gk + 1;
     ak_nx    <= ak + 1;
     pw_nx    <= pw_k + 1;
+    p_nx     <= p_k + 1;
     pow_done <= pow_done_i;
   end generate fast_g;
 
   done_o <= done;
-  busy_o <= '0' when g = G_IDLE and (G_LFAST or done = '0') else '1';
+  busy_o <= n_have when G_LQUEUE else '0' when g = G_IDLE and (G_LFAST or done = '0') else '1';
+  -- the normalization unit is free of h (the first round of G_H)
+  n_iss  <= '1' when G_LQUEUE and n_run = '1' and not (g = G_H and ph = '0') else '0';
+  n_knx  <= f_after(fm, n_k);
   tra    <= tk when G_LFAST else gk;
   pow_act_o <= pow_act;
   ctx_g : if G_LPIPE generate
@@ -365,32 +410,34 @@ begin
     rctx    <= rctx_i(C_CW-1 downto 0);
     dpos_o  <= dposc(to_integer(rctx));
     dneg_o  <= dnegc(to_integer(rctx));
-    tdpos   <= dposc(to_integer(tctx(C_CW-1 downto 0)));
-    tdneg   <= dnegc(to_integer(tctx(C_CW-1 downto 0)));
   else generate
     ci     <= 0;
     dpos_o <= dposc(0);
     dneg_o <= dnegc(0);
-    tdpos  <= dposc(0);
-    tdneg  <= dnegc(0);
   end generate ctx_g;
   pctx_g : if G_LQUEUE generate
     gp <= ctx(C_PW-1 downto 0);
     tp <= tctx(C_PW-1 downto 0);
-    dp <= (others => dctx);
-    wp <= (others => w2_t(6));
-    pp <= (others => pctx);
+    dp <= dctx(C_PW-1 downto 0);
+    wp <= unsigned(w2_t(5 + C_PW downto 6));
+    pp <= pctx(C_PW-1 downto 0);
     gi <= to_integer(gp);
     ti <= to_integer(tp);
     di <= to_integer(dp);
     wi <= to_integer(wp);
     dk <= d_k;
+    s1_c <= to_integer(unsigned(s1_t(7 downto 6)));
+    s2_c <= to_integer(unsigned(s2_t(7 downto 6)));
+    q_ra <= p_k;
   else generate
     gi <= 0;
     ti <= 0;
     di <= 0;
     wi <= 0;
     dk <= ak;
+    s1_c <= ci;
+    s2_c <= 0;
+    q_ra <= gk;
   end generate pctx_g;
   dpos <= dposc(ci);
   dneg <= dnegc(ci);
@@ -425,14 +472,18 @@ begin
   -- G_N), the word into bq_r. The EXT2 writes are done before a start (xf_seq loads the descriptor after the F-pass
   -- of the last object), thus the word of the start clock is the word of G_N.
   ra_pf_g : for i in 0 to 2 generate
-    bank_ra(i) <= k_first when g = G_IDLE else gk_nx;
+    q_g : if G_LQUEUE generate
+      bank_ra(i) <= n_knx when n_iss = '1' else n_k;
+    else generate
+      bank_ra(i) <= k_first when g = G_IDLE else gk_nx;
+    end generate q_g;
   end generate ra_pf_g;
   bank_ra(3) <= dk;
   bank_ra(4) <= ak;
   bank_ra(5) <= ak;
   bank_ra(6) <= gk;
   bank_ra(7) <= gk;
-  bank_ra(8) <= gk;
+  bank_ra(8) <= q_ra;
   bank_ra(9) <= gk;
   bank_ra(10) <= rk;
   bank_ra(11) <= rk;
@@ -469,18 +520,20 @@ begin
   ---------------------------------------------------------------------------
   lane_g : for l in 0 to 2 generate
     mul : entity work.sgpu_xf_mul
-      generic map (G_A => 18, G_B => 18, G_TAG => 6, G_LAT => G_LAT)
+      generic map (G_A => 18, G_B => 18, G_TAG => 8, G_LAT => G_LAT)
       port map (clk_i => clk_i, v_i => lv, tag_i => ltag, a_i => la(l), b_i => lb(l),
                 v_o => rv(l), tag_o => rtag(l), p_o => rp(l));
   end generate lane_g;
 
   x_ram : entity work.sgpu_xf_kram generic map (G_W => 16, G_AW => 3 + C_PW)
-    port map (clk_i => clk_i, we_i => x_we, wa_i => unsigned'(gp & pk), d_i => std_logic_vector(px(15 downto 0)),
+    port map (clk_i => clk_i, we_i => x_we, wa_i => unsigned'(pc(C_PW-1 downto 0) & pk), d_i => std_logic_vector(px(15 downto 0)),
               ra_i => unsigned'(tp & tra), q_o => x_q);
-  qs_ram : entity work.sgpu_xf_kram generic map (G_W => 17)
-    port map (clk_i => clk_i, we_i => qs_we, wa_i => pk, d_i => std_logic_vector(px), ra_i => gk, q_o => qs_q);
-  qp_ram : entity work.sgpu_xf_kram generic map (G_W => 17)
-    port map (clk_i => clk_i, we_i => qp_we, wa_i => pk, d_i => std_logic_vector(px), ra_i => gk, q_o => qp_q);
+  qs_ram : entity work.sgpu_xf_kram generic map (G_W => 17, G_AW => 3 + C_QW)
+    port map (clk_i => clk_i, we_i => qs_we, wa_i => unsigned'(pc(C_QW-1 downto 0) & pk), d_i => std_logic_vector(px),
+              ra_i => unsigned'(p_x(C_QW-1 downto 0) & q_ra), q_o => qs_q);
+  qp_ram : entity work.sgpu_xf_kram generic map (G_W => 17, G_AW => 3 + C_QW)
+    port map (clk_i => clk_i, we_i => qp_we, wa_i => unsigned'(pc(C_QW-1 downto 0) & pk), d_i => std_logic_vector(px),
+              ra_i => unsigned'(p_x(C_QW-1 downto 0) & q_ra), q_o => qp_q);
 
   ---------------------------------------------------------------------------
   -- pow results (in the order of the requests: spot of all lights, then specular of all lights)
@@ -490,11 +543,24 @@ begin
   pow_e_o <= pow_e;
   sp_we <= (pow_act or pow_q_en) and pow_done and not pw_ph;
   sv_we <= (pow_act or pow_q_en) and pow_done and pw_ph;
+  -- the values that do not come from pow are set at the write (timing: the read is before the factor multiplier):
+  -- spot 1 without a spot, 0 outside of the cone; specular 0 without the term or with n . u = 0
+  pw_z_g : if G_LQUEUE generate
+    w_side <= dposc(to_integer(pctx)) or dnegc(to_integer(pctx));
+    w_out  <= spot0(to_integer(pctx));
+  else generate
+    w_side <= dpos or dneg;
+    w_out  <= spot0(0);
+  end generate pw_z_g;
+  sp_d <= std_logic_vector(to_unsigned(16384, 15)) when obj_i.spot_mask(to_integer(pw_k)) = '0' else
+          (others => '0') when w_out(to_integer(pw_k)) = '1' else std_logic_vector(pow_val_i);
+  sv_d <= std_logic_vector(pow_val_i) when obj_i.spec_mask(to_integer(pw_k)) = '1' and w_side(to_integer(pw_k)) = '1'
+          else (others => '0');
   sp_ram : entity work.sgpu_xf_kram generic map (G_W => 15, G_AW => 3 + C_PW)
-    port map (clk_i => clk_i, we_i => sp_we, wa_i => unsigned'(pp & pw_k), d_i => std_logic_vector(pow_val_i),
+    port map (clk_i => clk_i, we_i => sp_we, wa_i => unsigned'(pp & pw_k), d_i => sp_d,
               ra_i => unsigned'(tp & tra), q_o => sp_q);
   sv_ram : entity work.sgpu_xf_kram generic map (G_W => 15, G_AW => 3 + C_PW)
-    port map (clk_i => clk_i, we_i => sv_we, wa_i => unsigned'(pp & pw_k), d_i => std_logic_vector(pow_val_i),
+    port map (clk_i => clk_i, we_i => sv_we, wa_i => unsigned'(pp & pw_k), d_i => sv_d,
               ra_i => unsigned'(tp & tra), q_o => sv_q);
 
   ---------------------------------------------------------------------------
@@ -528,7 +594,7 @@ begin
   -- attenuation
   ---------------------------------------------------------------------------
   wmul : entity work.sgpu_xf_mul
-    generic map (G_A => 34, G_B => 52, G_TAG => 7, G_LAT => G_WLAT)
+    generic map (G_A => 34, G_B => 52, G_TAG => 8, G_LAT => G_WLAT)
     port map (clk_i => clk_i, v_i => wv, tag_i => wtag, a_i => wa, b_i => wb, v_o => wr_v, tag_o => wr_t, p_o => wr_p);
   sq_we <= w2_v when w2_t(5 downto 4) = "00" else '0';
   r1_we <= w2_v when w2_t(5 downto 4) = "01" else '0';
@@ -546,96 +612,27 @@ begin
     port map (clk_i => clk_i, we_i => att_we, wa_i => ak, d_i => att_d, ra_i => gk, q_o => att_q);
 
   ---------------------------------------------------------------------------
-  -- G_LFAST: C_NE division units: att = (2^40 + den / 2) / den (radix 4, as A_D3 and A_DIV with G_LPIPE); a
+  -- G_LFAST: C_NE division units: att = (2^40 + den / 2) / den (sgpu_xf_recip, 1 .. 13 steps); a
   -- unit takes the next light in the clock of its write (E_WR)
   ---------------------------------------------------------------------------
   div_fast_g : if G_LFAST generate
-    e_q_g <= e_q(esel(ti)(to_integer(tk)));
+    e_q_g <= e_q(tk_e);
+    -- den of the dispatch for all units: normalized, and the numerator for the least number of steps
+    recip_in(e_den, e_bl, e_sat, e_dn, e_wn, e_m);
+
     unit_g : for e in 0 to C_NE-1 generate
-      type e_t is (E_IDLE, E_SET, E_DIV, E_WR);
-      signal est   : e_t := E_IDLE;
-      signal eden  : unsigned(44 downto 0) := (others => '0');
-      signal eden3 : unsigned(46 downto 0) := (others => '0');
-      signal erem  : unsigned(44 downto 0) := (others => '0');
-      signal ebits : unsigned(25 downto 0) := (others => '0');
-      signal equo  : unsigned(24 downto 0) := (others => '0');
-      signal ecnt  : natural range 0 to 12 := 0;
-    begin
       ram : entity work.sgpu_xf_kram generic map (G_W => 25, G_AW => 3 + C_PW)
         port map (clk_i => clk_i, we_i => e_we(e), wa_i => unsigned'(e_wp(e) & e_wk(e)), d_i => e_d(e),
                   ra_i => unsigned'(tp & tk), q_o => e_q(e));
-      e_quiet(e) <= '1' when est = E_IDLE else '0';
-      e_free(e) <= '1' when (est = E_IDLE or est = E_WR) and e_go(e) = '0' else '0';
+      div : entity work.sgpu_xf_recip
+        port map (clk_i => clk_i, rst_i => rst_i, go_i => e_go(e), d_i => e_dn, w_i => e_wn, m_i => e_m, sat_i => e_sat,
+                  free_o => e_free(e), quiet_o => e_quiet(e), we_o => e_we(e), q_o => e_d(e));
       ep : process(clk_i)
-        variable rr : unsigned(44 downto 0);
-        variable r4 : unsigned(46 downto 0);
-        variable t1, t2, t3 : unsigned(47 downto 0);
-        variable qd : unsigned(1 downto 0);
       begin
         if rising_edge(clk_i) then
-          e_we(e) <= '0';
-          case est is
-            when E_IDLE | E_WR =>          -- E_WR: e_we, the write of light e_wk
-              est <= E_IDLE;
-            when E_SET =>                  -- A_D3: the first step takes the bit 25 and 24, with a 0 before the 25 bits
-              ecnt  <= 12;
-              equo  <= (others => '0');
-              rr    := shift_left(to_unsigned(1, 45), 40) + shift_right(eden, 1);
-              erem  <= (others => '0');
-              erem(18 downto 0) <= rr(44 downto 26);
-              ebits <= rr(25 downto 0);
-              eden3 <= resize(eden, 47) + shift_left(resize(eden, 47), 1);
-              if eden > shift_left(to_unsigned(1, 45), 41) then
-                e_d(e)  <= (others => '0');
-                e_we(e) <= '1';
-                est     <= E_WR;
-              elsif eden <= 65536 then
-                e_d(e)  <= std_logic_vector(shift_left(to_unsigned(1, 25), 24));
-                e_we(e) <= '1';
-                est     <= E_WR;
-              else
-                est <= E_DIV;
-              end if;
-            when E_DIV =>                  -- A_DIV: two bits of the quotient
-              r4 := erem(44 downto 0) & ebits(25 downto 24);
-              ebits <= ebits(23 downto 0) & "00";
-              t1 := ('0' & r4) - resize(eden, 48);
-              t2 := ('0' & r4) - shift_left(resize(eden, 48), 1);
-              t3 := ('0' & r4) - resize(eden3, 48);
-              if t3(47) = '0' then
-                qd := "11";
-              elsif t2(47) = '0' then
-                qd := "10";
-              elsif t1(47) = '0' then
-                qd := "01";
-              else
-                qd := "00";
-              end if;
-              case qd is
-                when "11"   => rr := t3(44 downto 0);
-                when "10"   => rr := t2(44 downto 0);
-                when "01"   => rr := t1(44 downto 0);
-                when others => rr := r4(44 downto 0);
-              end case;
-              erem   <= rr;
-              equo   <= equo(22 downto 0) & qd;
-              e_d(e) <= std_logic_vector(unsigned'(equo(22 downto 0) & qd));
-              if ecnt = 0 then
-                e_we(e) <= '1';
-                est     <= E_WR;
-              else
-                ecnt <= ecnt - 1;
-              end if;
-          end case;
-          if e_go(e) = '1' then            -- only in E_IDLE or E_WR (e_free)
-            assert est = E_IDLE or est = E_WR report "sgpu_xf_light_full: division unit busy" severity failure;
-            eden    <= e_den;
+          if e_go(e) = '1' then
             e_wk(e) <= e_k;
             e_wp(e) <= e_p;
-            est     <= E_SET;
-          end if;
-          if rst_i = '1' then
-            est <= E_IDLE;
           end if;
         end if;
       end process ep;
@@ -654,8 +651,14 @@ begin
     variable r4   : unsigned(46 downto 0);
     variable t1, t2, t3 : unsigned(47 downto 0);
     variable qd   : unsigned(1 downto 0);
+    variable v_tp, v_dp : natural range 0 to 3;
+    variable v_po : natural range 0 to 2;
+    variable chk_nw, chk_nt : natural := 0;   -- simulation: vertices with a normal, vertices that G has taken
   begin
     if rising_edge(clk_i) then
+      v_tp := t_pend;
+      v_dp := d_pend;
+      v_po := p_open;
       nv   <= '0';
       lv   <= '0';
       fv   <= '0';
@@ -698,24 +701,25 @@ begin
             s2 <= s1;
           end if;
           if s1_v = '1' then
-            dposc(ci)(kk) <= '0';
-            dnegc(ci)(kk) <= '0';
+            dposc(s1_c)(kk) <= '0';
+            dnegc(s1_c)(kk) <= '0';
             if s1 > 0 then
-              dposc(ci)(kk) <= '1';
+              dposc(s1_c)(kk) <= '1';
             elsif s1 < 0 then
-              dnegc(ci)(kk) <= '1';
+              dnegc(s1_c)(kk) <= '1';
             end if;
           end if;
         when "01" =>                       -- - u . S
           s2 <= -s1;
         when others =>                     -- n . h on the side of the light
-          if dneg(kk) = '1' then
+          if dnegc(s1_c)(kk) = '1' then
             s2 <= -s1;
           else
             s2 <= s1;
           end if;
       end case;
       pk <= unsigned(s2_t(2 downto 0));
+      pc <= unsigned(s2_t(7 downto 6));
       kk := to_integer(unsigned(s2_t(2 downto 0)));
       sh := unsigned(s2);
       if s2_v = '1' then
@@ -730,9 +734,9 @@ begin
           when "01" =>
             qs_we <= '1';
             ca := shift_left(resize(signed('0' & cut_q), 38), 16);
-            spot0(gi)(kk) <= '0';
+            spot0(s2_c)(kk) <= '0';
             if s2 < ca then
-              spot0(gi)(kk) <= '1';
+              spot0(s2_c)(kk) <= '1';
             end if;
             if s2 < 0 then
               px <= (others => '0');
@@ -769,9 +773,8 @@ begin
           if G_LQUEUE then                 -- the last specular value of a vertex: T can start
             pw_ph <= not pw_ph;
             if pw_ph = '1' then
-              assert t_pend = '0' report "sgpu_xf_light_full: T is not free" severity failure;
-              t_pend <= '1';
-              pctx   <= not pctx;
+              v_tp := v_tp + 1;
+              pctx <= pctx + 1;
             end if;
           end if;
         end if;
@@ -808,20 +811,14 @@ begin
         end if;
         if t_run = '1' then
           -- the issue of the last clock (t_kind, tk): f = att spot, y = x f, s = pow f (G_F, G_Y)
-          kk := to_integer(tk);
           fa <= signed(resize(unsigned(f_q), 26));
           case t_kind is
             when 1 =>
+              assert tk_e = esel(ti)(to_integer(tk)) report "sgpu_xf_light_full: tk_e" severity failure;
               fv   <= '1';
               ftag <= "00" & t_last & std_logic_vector(tk);
               fa   <= signed(resize(unsigned(e_q_g), 26));
-              if obj_i.spot_mask(kk) = '0' then
-                fb <= to_signed(16384, 17);
-              elsif spot0(ti)(kk) = '1' then
-                fb <= (others => '0');
-              else
-                fb <= signed(resize(unsigned(sp_q), 17));
-              end if;
+              fb   <= signed(resize(unsigned(sp_q), 17));
             when 2 =>
               fv   <= '1';
               ftag <= "01" & '0' & std_logic_vector(tk);
@@ -829,11 +826,7 @@ begin
             when 3 =>
               fv   <= '1';
               ftag <= "10" & t_last & std_logic_vector(tk);
-              if obj_i.spec_mask(kk) = '0' or (tdpos(kk) = '0' and tdneg(kk) = '0') then
-                fb <= (others => '0');
-              else
-                fb <= signed(resize(unsigned(sv_q), 17));
-              end if;
+              fb   <= signed(resize(unsigned(sv_q), 17));
             when others =>
               null;
           end case;
@@ -858,6 +851,7 @@ begin
             end if;
           elsif t_fdone = '0' and att_rdy(ti)(to_integer(t_fk)) = '1' then
             tk     <= t_fk;
+            tk_e   <= esel(ti)(to_integer(t_fk));      -- a register: this select was in front of the multiplier
             t_kind <= 1;
             t_last <= '0';
             if t_fk = nlm then
@@ -875,8 +869,8 @@ begin
               tail_c <= tail_c - 1;        -- the end of G_NW below changes it again
             end if;
           end if;
-        elsif G_LQUEUE and t_pend = '1' then
-          t_pend  <= '0';
+        elsif G_LQUEUE and t_pend /= 0 then
+          v_tp    := v_tp - 1;
           t_run   <= '1';
           tctx    <= tctx + 1;
           t_fk    <= k_first;
@@ -895,16 +889,39 @@ begin
           h_rdy(to_integer(nk)) <= '1';
         end if;
         if qs_we = '1' then
-          qs_rdy(to_integer(pk)) <= '1';
+          qs_rdy(to_integer(pc(0 downto 0)))(to_integer(pk)) <= '1';
         end if;
         if qp_we = '1' then
-          qp_rdy(to_integer(pk)) <= '1';
+          qp_rdy(to_integer(pc(0 downto 0)))(to_integer(pk)) <= '1';
         end if;
         if sq_we = '1' then
           sq_rdy(to_integer(unsigned(w2_t(2 downto 0)))) <= '1';
         end if;
         if n_first = '1' then
           n_seen <= '1';
+        end if;
+        -- P: the pow requests, spot of all lights, then specular of all lights
+        if p_open = 0 then                 -- a new object can have another first light
+          p_k <= k_first;
+        elsif pow_hold_i = '0' and ((p_ph = '0' and qs_rdy(to_integer(p_x(0 downto 0)))(to_integer(p_k)) = '1')
+                                    or (p_ph = '1' and qp_rdy(to_integer(p_x(0 downto 0)))(to_integer(p_k)) = '1')) then
+          pow_v <= '1';
+          if p_ph = '0' then
+            pow_q <= unsigned(qs_q);
+            pow_e <= unsigned(bank_q(8)(23 downto 0));
+          else
+            pow_q <= unsigned(qp_q);
+            pow_e <= obj_i.spec_power;
+          end if;
+          p_k <= p_nx;
+          if p_k = nlm then
+            p_k  <= k_first;
+            p_ph <= not p_ph;
+            if p_ph = '1' then
+              p_x  <= p_x + 1;
+              v_po := v_po - 1;
+            end if;
+          end if;
         end if;
       end if;
 
@@ -917,9 +934,80 @@ begin
         nlm <= f_high(fm);
       end if;
 
+      -- G_LQUEUE: N, P - p of the lights
+      if G_LQUEUE then
+        if n_run = '0' then
+          n_k <= k_first;
+        end if;
+        if start_i = '1' then
+          assert n_have = '0' report "sgpu_xf_light_full: start while busy" severity failure;
+          n_have <= '1';
+          n_run  <= '1';
+        end if;
+        if n_iss = '1' then
+          nv   <= '1';
+          ntag <= "00" & std_logic_vector(n_k);
+          for i in 0 to 2 loop
+            nvec(47*i+46 downto 47*i) <= std_logic_vector(resize(resize(signed(bq_r(i)), 33)
+                                                                 - resize(signed(p_i(32*i+31 downto 32*i)), 33), 47));
+          end loop;
+          n_k <= n_knx;
+          if n_k = nlm then
+            n_run <= '0';
+          end if;
+        end if;
+        -- pragma translate_off
+        -- a normal of the next vertex is not written before G and A have read that of this vertex
+        if u_we = '1' and nk = k_first then
+          chk_nw := chk_nw + 1;
+        end if;
+        assert u_we = '0' or chk_nw <= chk_nt or not ((g = G_H and nk >= gk) or a = A_SQ or (a = A_K1 and nk >= ak))
+          report "sgpu_xf_light_full: a normal of the next vertex is too early" severity failure;
+        if g = G_IDLE and n_seen = '1' and a = A_IDLE and tail_c <= 2 and p_open <= 1 then
+          chk_nt := chk_nt + 1;
+        end if;
+        if rst_i = '1' then
+          chk_nw := 0;
+          chk_nt := 0;
+        end if;
+        -- pragma translate_on
+      end if;
+
       case g is
         when G_IDLE =>
-          if start_i = '1' then
+          if G_LQUEUE then
+            -- the first norm result is written, the others follow in each clock; A is free, and T does not need the
+            -- values of the vertex with this context any more
+            if n_seen = '1' and a = A_IDLE and tail_c <= 2 and p_open <= 1 then
+              n_seen <= '0';
+              n_have <= '0';
+              for i in 0 to 2 loop
+                n_r(i) <= signed(n_i(16*i+15 downto 16*i));
+              end loop;
+              ctx    <= ctx + 1;
+              k2_rdy((gi + 1) mod 2**C_PW) <= (others => '0');
+              h_rdy  <= (others => '0');
+              qs_rdy((gi + 1) mod 2) <= (others => '0');
+              qp_rdy((gi + 1) mod 2) <= (others => '0');
+              v_po := v_po + 1;
+              sq_rdy <= (others => '0');
+              att_rdy((gi + 1) mod 2**C_PW) <= (others => '0');
+              actx   <= ctx + 1;
+              att_go <= '1';
+              v_dp := v_dp + 1;
+              if not (t_run = '1' and y_last = '1') then
+                tail_c <= tail_c + 1;
+              else
+                tail_c <= tail_c;
+              end if;
+              if tail_c = 0 then           -- no pow result is open (a new object can have another first light)
+                pw_k <= k_first;
+              end if;
+              gk <= k_first;
+              ph <= '0';
+              g  <= G_H;
+            end if;
+          elsif start_i = '1' then
             for i in 0 to 2 loop
               p_r(i) <= signed(p_i(32*i+31 downto 32*i));
               n_r(i) <= signed(n_i(16*i+15 downto 16*i));
@@ -946,29 +1034,7 @@ begin
           end if;
 
         when G_NW =>
-          if G_LQUEUE then
-            -- the first norm result is written, the others follow in each clock; A is free, and T does not need the
-            -- values of the vertex with this context any more
-            if n_seen = '1' and a = A_IDLE and tail_c <= 1 then
-              n_seen <= '0';
-              k2_rdy(gi) <= (others => '0');
-              h_rdy  <= (others => '0');
-              qs_rdy <= (others => '0');
-              qp_rdy <= (others => '0');
-              sq_rdy <= (others => '0');
-              att_rdy(gi) <= (others => '0');
-              actx   <= ctx(0);
-              att_go <= '1';
-              assert d_pend = '0' report "sgpu_xf_light_full: D is not free" severity failure;
-              d_pend <= '1';
-              if not (t_run = '1' and y_last = '1') then
-                tail_c <= tail_c + 1;
-              else
-                tail_c <= tail_c;
-              end if;
-              g <= G_H;
-            end if;
-          elsif G_LFAST then                  -- T and A of the vertex before are done: their values may change
+          if G_LFAST then                  -- T and A of the vertex before are done: their values may change
             if n_last = '1' then
               n_seen <= '1';
             end if;
@@ -988,7 +1054,7 @@ begin
         when G_H =>                        -- n . u and h; u . S
           lv   <= '1';
           if ph = '0' then
-            ltag <= "00" & '0' & std_logic_vector(gk);
+            ltag <= std_logic_vector(ctx) & "00" & '0' & std_logic_vector(gk);
             nv   <= '1';
             ntag <= '1' & last & std_logic_vector(gk);
             for i in 0 to 2 loop
@@ -996,7 +1062,7 @@ begin
                                                                   + shift_left(resize(obj_i.eye(i), 20), 2), 47));
             end loop;
           else
-            ltag <= "01" & '0' & std_logic_vector(gk);
+            ltag <= std_logic_vector(ctx) & "01" & '0' & std_logic_vector(gk);
             if last = '1' then
               ltag(3) <= '1';
             end if;
@@ -1029,7 +1095,7 @@ begin
           end if;
 
         when G_D =>                        -- n . h
-          ltag <= "10" & last & std_logic_vector(gk);
+          ltag <= std_logic_vector(ctx) & "10" & last & std_logic_vector(gk);
           for i in 0 to 2 loop
             la(i) <= signed(h_q(18*i+17 downto 18*i));
             lb(i) <= resize(n_r(i), 18);
@@ -1040,10 +1106,8 @@ begin
             if last = '1' then
               gk <= k_first;
               g  <= G_DW;
-              if G_LQUEUE then             -- the pow results of the vertex before are complete
-                assert pw_ph = '0' report "sgpu_xf_light_full: pow results are open" severity failure;
-                pw_k <= k_first;
-                g    <= G_P;
+              if G_LQUEUE then             -- the pow requests: P
+                g <= G_IDLE;
               end if;
             end if;
           end if;
@@ -1058,8 +1122,7 @@ begin
           end if;
 
         when G_P =>
-          if not G_LFAST or (pow_hold_i = '0' and (not G_LQUEUE or (ph = '0' and qs_rdy(to_integer(gk)) = '1')
-                                                   or (ph = '1' and qp_rdy(to_integer(gk)) = '1'))) then
+          if not G_LFAST or pow_hold_i = '0' then
             pow_v <= '1';
             if ph = '0' then
               pow_q <= unsigned(qs_q);
@@ -1074,9 +1137,6 @@ begin
               ph <= not ph;
               if ph = '1' then
                 g <= G_PW;
-                if G_LQUEUE then
-                  g <= G_IDLE;
-                end if;
               end if;
             end if;
           end if;
@@ -1111,13 +1171,7 @@ begin
           if G_LFAST then
             fa <= signed(resize(unsigned(e_q_g), 26));
           end if;
-          if obj_i.spot_mask(to_integer(gk)) = '0' then
-            fb <= to_signed(16384, 17);
-          elsif spot0(0)(to_integer(gk)) = '1' then
-            fb <= (others => '0');
-          else
-            fb <= signed(resize(unsigned(sp_q), 17));
-          end if;
+          fb   <= signed(resize(unsigned(sp_q), 17));
           gk <= gk_nx;
           if last = '1' then
             gk <= k_first;
@@ -1140,12 +1194,7 @@ begin
             if last = '1' then
               ftag(3) <= '1';
             end if;
-            if obj_i.spec_mask(to_integer(gk)) = '0'
-              or (dpos(to_integer(gk)) = '0' and dneg(to_integer(gk)) = '0') then
-              fb <= (others => '0');
-            else
-              fb <= signed(resize(unsigned(sv_q), 17));
-            end if;
+            fb <= signed(resize(unsigned(sv_q), 17));
           end if;
           gk <= gk_nx;
           if last = '1' then
@@ -1203,7 +1252,7 @@ begin
 
         when A_SQ =>
           wv   <= '1';
-          wtag <= actx & "00" & last & std_logic_vector(ak);
+          wtag <= std_logic_vector(actx) & "00" & last & std_logic_vector(ak);
           wa   <= signed('0' & l_q);
           wb   <= signed(resize(unsigned(l_q), 52));
           ak   <= ak_nx;
@@ -1214,7 +1263,7 @@ begin
 
         when A_K1 =>
           wv   <= '1';
-          wtag <= actx & "01" & last & std_logic_vector(ak);
+          wtag <= std_logic_vector(actx) & "01" & last & std_logic_vector(ak);
           wa   <= signed(resize(unsigned(bank_q(4)(30 downto 0)), 34));
           wb   <= signed(resize(unsigned(l_q), 52));
           ak   <= ak_nx;
@@ -1232,7 +1281,7 @@ begin
           end if;
 
         when A_K2 =>
-          wtag <= actx & "10" & last & std_logic_vector(ak);
+          wtag <= std_logic_vector(actx) & "10" & last & std_logic_vector(ak);
           wa   <= signed(resize(unsigned(bank_q(5)(30 downto 0)), 34));
           wb   <= signed(resize(unsigned(sq_q), 52));
           if not G_LQUEUE or sq_rdy(to_integer(ak)) = '1' then
@@ -1286,6 +1335,8 @@ begin
               end if;
             end loop;
             e_den <= den;
+            e_bl  <= f_bitlen(den);
+            e_sat <= '1' when den <= 65536 else '0';
             e_k   <= ak;
             if e_free /= (e_free'range => '0') then
               if last = '1' then
@@ -1388,9 +1439,9 @@ begin
       if G_LQUEUE then
         case d is
           when D_IDLE =>
-            if d_pend = '1' then
-              d_pend <= '0';
-              dctx   <= not dctx;
+            if d_pend /= 0 then
+              v_dp   := v_dp - 1;
+              dctx   <= dctx + 1;
               d_k    <= k_first;
               d      <= D_SEL;
             end if;
@@ -1413,6 +1464,8 @@ begin
               end if;
             end loop;
             e_den <= den;
+            e_bl  <= f_bitlen(den);
+            e_sat <= '1' when den <= 65536 else '0';
             e_k   <= d_k;
             e_p   <= dp;
             if e_free /= (e_free'range => '0') then
@@ -1426,19 +1479,25 @@ begin
         end case;
       end if;
 
+      t_pend <= v_tp;
+      d_pend <= v_dp;
+      p_open <= v_po;
       if rst_i = '1' then
         d      <= D_IDLE;
-        d_pend <= '0';
-        dctx   <= '1';
+        d_pend <= 0;
+        dctx   <= "11";
         done   <= '0';
         att_go <= '0';
         e_go   <= (others => '0');
         nv <= '0'; lv <= '0'; fv <= '0'; wv <= '0'; pow_v <= '0';
         ctx  <= "11";
         tctx <= "11";
-        pctx <= '0';
-        t_pend <= '0';
+        pctx <= "00";
+        t_pend <= 0;
         tail_c <= 0;
+        p_open <= 0;
+        p_x    <= "00";
+        p_ph   <= '0';
         pw_ph  <= '0';
         g  <= G_IDLE;
         a  <= A_IDLE;
@@ -1446,6 +1505,8 @@ begin
         t_run  <= '0';
         n_first <= '0';
         n_seen <= '0';
+        n_have <= '0';
+        n_run  <= '0';
       end if;
     end if;
   end process proc;

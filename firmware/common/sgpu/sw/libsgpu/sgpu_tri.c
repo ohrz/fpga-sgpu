@@ -1190,6 +1190,50 @@ size_t sgpu_list_pack(struct sgpu_entry *dst, const struct sgpu_entry *src, size
     return o;
 }
 
+/* the coordinate (18 bits) with the low 10 bits lo in a - 512 .. a + 511 */
+static uint32_t flat_restore(int32_t a, uint32_t lo)
+{
+    uint32_t d = (lo - (uint32_t)a) & 1023u;
+    return (uint32_t)(a + (int32_t)(d & 511u) - (int32_t)(d & 512u)) & 0x3FFFFu;
+}
+
+size_t sgpu_list_unflat(struct sgpu_entry *dst, const struct sgpu_entry *src, size_t units)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < units;) {
+        const struct sgpu_entry *e = &src[i];
+        uint32_t f = sgpu_flags(e);
+        int flat = sgpu_op(e) == SGPU_OP_PFLAT && (f & SGPU_F_Z) && !(f & SGPU_F_G);
+        unsigned r = !!(f & SGPU_F_R), n = flat ? 2u + r : sgpu_units(e);
+        if (i + n > units)
+            n = (unsigned)(units - i), flat = 0;   /* a cut entry: copied */
+        if (!flat) {
+            if (dst)
+                memcpy(&dst[o], e, n * sizeof(*e));
+            o += n;
+        } else {
+            if (dst) {
+                const uint32_t *l = e[n - 1].w, w3 = e[0].w[3];
+                int32_t x = (int16_t)e[0].w[1], y = (int16_t)w3;
+                struct sgpu_entry *d = &dst[o];
+                d[0] = e[0];
+                d[0].w[0] = (e[0].w[0] & 0xFFFFFFu) | SGPU_OP_PTRI << 24;
+                d[0].w[1] = e[0].w[1] & 0xFFFF0000u;
+                d[0].w[3] = ((uint32_t)x & 0x3FFFFu) | (uint32_t)y << 18;
+                if (r)
+                    d[1] = e[1];
+                d[1 + r] = sgpu_cont(flat_restore(x, w3 >> 16) | ((uint32_t)y >> 14 & 15u) << 18,
+                                     flat_restore(y, w3 >> 26 | l[0] << 6), flat_restore(x, l[0] >> 4),
+                                     flat_restore(y, l[0] >> 14));
+                d[2 + r] = sgpu_cont(0, l[1], l[2], l[3]);
+            }
+            o += n + 1u;
+        }
+        i += n;
+    }
+    return o;
+}
+
 /* record idx of bank b: x, y, z, c; returns 0 for an invalid reference (the vertex INT32_MIN, INT32_MIN, 0, 0) */
 static int ix_rec(const struct sgpu_vbank *vb, unsigned b, unsigned idx, int zc, uint32_t r[4])
 {

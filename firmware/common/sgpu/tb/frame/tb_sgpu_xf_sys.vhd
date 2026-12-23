@@ -44,11 +44,12 @@
 --        while the sort of A runs: B has its own job, list, bank, buffer and
 --        destination. At the commit of A the bench destroys all input of A,
 --        thus a register of A that B still uses gives a wrong list
---     6  2 frames: each pixel = tb_blend(G_REF, input), no LINE_MISS
+--     6  2 frames: each pixel = tb_blend(G_REF, input), no LINE_MISS. With
+--        G_XF_PORT job B (without chain) runs again and again beside them
 --   G_OVERLOAD: a frame with more objects in a line than the walker can do in
 --   time. Without the steps 2b and 2c; step 6 has no limit, it reports the
 --   lines without the overlay, the wrong pixels and the jumps of the list
---   fetcher (G_LINE_SKIP, WALK_LIMIT bit 16) for each frame.
+--   fetcher (G_LINE_SKIP, WALK_LIMIT bits 16 and 17) for each frame.
 --   mon_port runs during all steps: no gap in the pending flag between a
 --   start and the commit (TC2), the valid signals of the shared port keep
 --   their values until ready, no open burst when the port changes its owner.
@@ -110,12 +111,18 @@ entity tb_sgpu_xf_sys is
     G_SORT_SLICE   : boolean := false;
     G_XF_PORT      : boolean := false;  -- own AXI port of the unit, step 2d (a job while the sort before runs)
     G_XF_SHARE     : boolean := false;  -- with G_XF_PORT: the list fetcher reads through the port of the unit
+    G_XF_B_OPEN    : natural := 1;      -- with G_XF_SHARE: open bursts of the unit at the shared port
+    G_XF_B_DYN     : boolean := false;  -- with G_XF_B_OPEN > 1: 1 burst while the list fetcher needs data
+    G_XF_WMERGE    : boolean := false;  -- write bursts of the unit of up to 64 bytes
     G_PACK_TRI     : boolean := false;  -- packed triangles in the sorted list (a dump with SGPU_CAPS3 bit 24)
     G_FAST_FILL    : boolean := false;  -- four lines, split color RAM, color hold and Z forward (as the Zybo)
     G_LATE_LIMIT   : boolean := false;  -- WALK_LIMIT 1024 (needs G_FAST_FILL)
     G_LINE_SKIP    : boolean := false;  -- WALK_LIMIT bit 16
+    G_LATE_SKIP    : boolean := false;  -- WALK_LIMIT bit 17 (needs G_LINE_SKIP)
     G_OVERLOAD     : boolean := false;
-    G_SETUP_STREAM : natural := 0       -- sgpu_core G_SETUP_STREAM: plane dividers of the streaming setup
+    G_SETUP_STREAM : natural := 0;      -- sgpu_core G_SETUP_STREAM: plane dividers of the streaming setup
+    G_PACK_FLAT    : boolean := false;
+    G_STARTS       : string := ""  -- optional oracle: expanded unit offset for each line
     );
 end entity tb_sgpu_xf_sys;
 
@@ -340,7 +347,7 @@ begin
         G_POLY_OFFSET => G_POLY_OFFSET,
         G_ZFUNC => G_ZFUNC, G_COLOR_MASK => G_COLOR_MASK, G_LOGIC_OP => G_LOGIC_OP, G_STENCIL => G_STENCIL,
         G_BLEND_FULL => G_BLEND_FULL,
-        G_SORT_SLICE => G_SORT_SLICE, G_XF_PORT => G_XF_PORT, G_XF_SHARE => G_XF_SHARE, G_PACK_TRI => G_PACK_TRI,
+        G_SORT_SLICE => G_SORT_SLICE, G_XF_PORT => G_XF_PORT, G_XF_SHARE => G_XF_SHARE, G_XF_B_OPEN => G_XF_B_OPEN, G_XF_B_DYN => G_XF_B_DYN, G_XF_WMERGE => G_XF_WMERGE, G_PACK_TRI => G_PACK_TRI, G_PACK_FLAT => G_PACK_FLAT,
         G_FOUR_LINES => G_FAST_FILL, G_SPLIT_COLOR => G_FAST_FILL, G_COLOR_HOLD => G_FAST_FILL,
         G_Z_FORWARD => G_FAST_FILL, G_LATE_LIMIT => G_LATE_LIMIT, G_LINE_SKIP => G_LINE_SKIP,
         G_SETUP_STREAM => G_SETUP_STREAM)
@@ -841,6 +848,7 @@ begin
     end procedure regs;
 
     -- the end of a job (and of its sort), the counters against the model
+    variable clks6 : natural;             -- XF_CLKS of the last job
     procedure job_done(tag : string; rep : boolean) is
       variable busy_seen : boolean := false;
       variable clks, vclks, fclks : natural;
@@ -877,6 +885,7 @@ begin
       vclks := to_nat(d);
       axr(16#264#, d);
       fclks := to_nat(d);
+      clks6 := clks;
       -- G_XF_DPIPE: the V-pass of a descriptor overlaps the F-pass before, each count alone <= XF_CLKS
       assert vclks > 0 and fclks > 0
              and ((not G_XF_DPIPE and vclks + fclks <= clks) or (G_XF_DPIPE and vclks <= clks and fclks <= clks))
@@ -981,6 +990,9 @@ begin
       end if;
       if G_LINE_SKIP then
         d(16) := '1';
+        if G_LATE_SKIP then
+          d(17) := '1';
+        end if;
       end if;
       axw(16#03C#, d);
       exp := d;
@@ -1039,6 +1051,9 @@ begin
           & integer'image(wrong - w0) & ", jumps " & integer'image(n_jump - n0);
       end loop;
       -- no jump: no line is full, or the rest of each full line is already in the fetcher
+      if G_LINE_SKIP and G_STARTS /= "" then
+        assert n_jump > 0 report "line skip coverage: no jump" severity failure;
+      end if;
       assert not G_LINE_SKIP or n_jump > n0 report "overload: no jump in this frame" severity warning;
       report "tb_sgpu_xf_sys: PASS (" & G_DUMP & ", overload)";
       done <= true;
@@ -1179,7 +1194,19 @@ begin
     axr(16#028#, miss0);
     n0 := checked;
     chk_mode <= 2;
-    frames(2);
+    if G_XF_PORT and not G_OVERLOAD then
+      w0 := out_frames;
+      nl := 0;
+      while out_frames < w0 + 2 loop
+        axw(16#200#, x"00000001");
+        job_done("job B beside the pixels", false);
+        nl := nl + 1;
+      end loop;
+      report "step 6: " & integer'image(nl) & " jobs in " & integer'image(out_frames - w0) & " frames, the last one "
+        & integer'image(clks6) & " clocks";
+    else
+      frames(2);
+    end if;
     chk_mode <= 0;
     axr(16#028#, d);
     assert d = miss0 report "LINE_MISS increments" severity failure;
@@ -1274,6 +1301,44 @@ begin
       end if;
     end loop;
   end process mon_fetch;
+
+  starts_g : if G_LINE_SKIP and G_STARTS /= "" generate
+    type starts_t is array (0 to C_VA-1) of natural;
+    impure function load_starts return starts_t is
+      file f : text open read_mode is G_STARTS;
+      variable l : line;
+      variable v : std_logic_vector(31 downto 0);
+      variable t : starts_t;
+    begin
+      for i in t'range loop
+        readline(f, l);
+        hread(l, v);
+        t(i) := to_integer(unsigned(v));
+      end loop;
+      assert endfile(f) severity failure;
+      return t;
+    end function;
+    constant starts : starts_t := load_starts;
+  begin
+    check_p : process(core_clk)
+      alias we is <<signal .tb_sgpu_xf_sys.dut.lt_we : std_logic>>;
+      alias y is <<signal .tb_sgpu_xf_sys.dut.lt_line : unsigned(12 downto 0)>>;
+      alias off is <<signal .tb_sgpu_xf_sys.dut.lt_start : unsigned(20 downto 0)>>;
+      alias jump is <<signal .tb_sgpu_xf_sys.dut.fetch.jgo : std_logic>>;
+      alias line_n is <<signal .tb_sgpu_xf_sys.dut.fetch.sk_n : unsigned(12 downto 0)>>;
+      alias target is <<signal .tb_sgpu_xf_sys.dut.fetch.tgt : unsigned(31 downto 0)>>;
+      alias base is <<signal .tb_sgpu_xf_sys.dut.fetch.active : unsigned(31 downto 0)>>;
+    begin
+      if rising_edge(core_clk) then
+        if we = '1' then
+          assert off = starts(to_integer(y)) report "wrong expanded line prefix" severity failure;
+        end if;
+        if jump = '1' then
+          assert target = base + 16 * starts(to_integer(line_n)) report "wrong jump address" severity failure;
+        end if;
+      end if;
+    end process;
+  end generate;
 
   mon_port : process
     alias pending      is <<signal .tb_sgpu_xf_sys.dut.pending : std_logic>>;

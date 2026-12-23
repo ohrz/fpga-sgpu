@@ -82,7 +82,8 @@ entity sgpu_list_expand is
     G_LQ       : positive := 16;      -- tokens, 1 .. 32
     G_FILLS    : positive := 8;       -- open line fills, 1 .. 8
     G_VQ       : positive := 16;      -- vertex values of the V FIFO, >= 4
-    G_PACK_TRI : boolean  := false    -- an ITRI becomes a PTRI (else a TRI)
+    G_PACK_TRI : boolean  := false;   -- an ITRI becomes a PTRI (else a TRI)
+    G_PACK_FLAT : boolean := false    -- an IFLAT becomes a PFLAT (with G_PACK_TRI)
     );
   port (
     clk_i       : in  std_logic;
@@ -120,7 +121,8 @@ entity sgpu_list_expand is
     in_o        : out unsigned(31 downto 0);
     miss_o      : out unsigned(31 downto 0);
     err_o       : out unsigned(31 downto 0);
-    wait_o      : out unsigned(31 downto 0)
+    wait_o      : out unsigned(31 downto 0);
+    flat_err_o  : out std_logic := '0'
     );
 end entity sgpu_list_expand;
 
@@ -157,7 +159,7 @@ architecture rtl of sgpu_list_expand is
   signal clr_c    : natural range 0 to G_VC_LINES := 0;
 
   -- X FIFO: 63:0 beat, 64 first, 88:65 offset, 91:89 expanded units
-  signal xf_d, xf_q : std_logic_vector(91 downto 0);
+  signal xf_d, xf_q : std_logic_vector(93 downto 0);   -- flat, triangle, units, offset, first, beat
   signal xf_rd, xf_valid : std_logic;
   signal xf_level : natural range 0 to G_FIFO;
 
@@ -247,6 +249,7 @@ architecture rtl of sgpu_list_expand is
   type w32x3_t is array (0 to 2) of std_logic_vector(31 downto 0);
   signal a_act    : std_logic := '0';
   signal a_kind   : a_kind_t := K_PASS;
+  signal a_flat   : boolean := false;
   signal a_nc2    : natural range 0 to 14 := 0;          -- beats of the compact entry
   signal a_nx2    : natural range 0 to 14 := 0;          -- beats of the expanded entry
   signal a_xb     : natural range 0 to 14 := 0;          -- beats taken from X
@@ -279,7 +282,7 @@ architecture rtl of sgpu_list_expand is
   -- kind of an entry from its first beat
   function kind_of(d : std_logic_vector(63 downto 0)) return a_kind_t is
   begin
-    if d(31 downto 24) = C_OP_ITRI then
+    if d(31 downto 24) = C_OP_ITRI or (G_PACK_FLAT and flat_tag(d(31 downto 0), C_OP_IFLAT)) then
       return K_TRI;
     end if;
     return K_PASS;
@@ -332,10 +335,12 @@ begin
   -----------------------------------------------------------------------------
   -- X FIFO and index queue
   -----------------------------------------------------------------------------
-  xf_d <= std_logic_vector(x_nx_i) & std_logic_vector(x_off_i) & x_first_i & x_d_i;
+  -- bits 93 and 92: the kind of the entry, decoded before the FIFO (timing); valid with the first beat
+  xf_d <= to_sl(G_PACK_FLAT and flat_tag(x_d_i(31 downto 0), C_OP_IFLAT)) & to_sl(kind_of(x_d_i) = K_TRI)
+          & std_logic_vector(x_nx_i) & std_logic_vector(x_off_i) & x_first_i & x_d_i;
 
   x_fifo : entity work.sgpu_fifo
-    generic map (G_WIDTH => 92, G_DEPTH => G_FIFO, G_QREG => true)
+    generic map (G_WIDTH => 94, G_DEPTH => G_FIFO, G_QREG => true)
     port map (clk_i => clk_i, rst_i => rst_i, clr_i => '0', wr_i => x_wr_i, d_i => xf_d, full_o => open,
               rd_i => xf_rd, valid_o => xf_valid, q_o => xf_q, level_o => xf_level);
 
@@ -358,7 +363,7 @@ begin
     iq_d(15 downto 0)  <= d(47 downto 32);
     if x_first_i = '1' then
       bk := d(15 downto 13);
-      zc := (d(C_F_Z) or d(C_F_G)) and to_sl(d(31 downto 24) = C_OP_ITRI);
+      zc := (d(C_F_Z) or d(C_F_G)) and to_sl(kind_of(d) = K_TRI);
       if kind_of(d) = K_TRI then
         cnt := 1;
       end if;
@@ -386,7 +391,7 @@ begin
           end if;
           g_b    <= 1;
           g_bank <= x_d_i(15 downto 13);
-          g_zc   <= (x_d_i(C_F_Z) or x_d_i(C_F_G)) and to_sl(x_d_i(31 downto 24) = C_OP_ITRI);
+          g_zc   <= (x_d_i(C_F_Z) or x_d_i(C_F_G)) and to_sl(k = K_TRI);
         elsif g_b /= 7 then
           g_b <= g_b + 1;
         end if;
@@ -526,7 +531,7 @@ begin
         c_in   <= (others => '0');
         c_miss <= (others => '0');
         c_err  <= (others => '0');
-      elsif a_start = '1' and kind_of(xf_q(63 downto 0)) /= K_PASS then
+      elsif a_start = '1' and xf_q(92) = '1' then
         c_in <= c_in + 1;
       end if;
       if rst_i = '1' then
@@ -663,7 +668,7 @@ begin
 
   -- a new entry: only when no entry is active
   a_start <= '1' when a_act = '0' and xf_valid = '1'
-                      and (kind_of(xf_q(63 downto 0)) /= K_PASS or space_ok = '1') else '0';
+                      and (xf_q(92) = '1' or space_ok = '1') else '0';
 
   -- G_PACK_TRI: the beat a_bc of the PTRI (a_vx, a_vy: 18 bits, f_pk_coord)
   pk_g : if G_PACK_TRI generate
@@ -704,6 +709,25 @@ begin
           w0 := a_vz(1);
           w1 := a_vz(2);
       end case;
+      -- 08: keep the header flags, order, colour and optional raster.
+      -- Use V0 XY as signed anchors. Only the low bits of V1,V2 are
+      -- needed; all three Z words remain bit-exact.
+      if G_PACK_FLAT and a_flat then
+        case a_bc is
+          when 0 =>
+            w0(31 downto 24) := C_OP_PFLAT;
+            w1(15 downto 0) := a_vx(0)(15 downto 0);
+          when 1 =>
+            w1 := a_vy(1)(5 downto 0) & a_vx(1)(9 downto 0) & a_vy(0)(15 downto 0);
+          when 4 =>
+            w0 := C_OP_CONT & a_vy(2)(9 downto 0) & a_vx(2)(9 downto 0) & a_vy(1)(9 downto 6);
+            w1 := a_vz(0);
+          when 5 =>
+            w0 := a_vz(1);
+            w1 := a_vz(2);
+          when others => null;
+        end case;
+      end if;
       a_beat <= w1 & w0;
     end process pk_p;
   end generate pk_g;
@@ -784,6 +808,32 @@ begin
                     or (a_act = '1' and a_kind /= K_PASS and xf_valid = '1' and a_xb < a_nc2) else '0';
   vf_rd <= '1' when a_act = '1' and a_kind /= K_PASS and vf_valid = '1' and a_vn < a_vneed else '0';
 
+  -- The histogram already fixed the output length. Refuse publication
+  -- rather than expanding a stale/invalid short tag into a longer entry.
+  check_flat_g : if G_PACK_FLAT generate
+    function fits(v : w32x3_t) return boolean is
+      variable a : signed(18 downto 0);
+    begin
+      a := resize(signed(v(0)(17 downto 0)), 19);
+      return flat_fits(a, 16) and
+             flat_fits(resize(signed(v(1)(17 downto 0)), 19) - a, 10) and
+             flat_fits(resize(signed(v(2)(17 downto 0)), 19) - a, 10);
+    end function;
+  begin
+    assert G_PACK_TRI severity failure;
+    process(clk_i)
+    begin
+      if rising_edge(clk_i) then
+        flat_err_o <= '0';
+        if a_flat and a_emit = '1' and a_bc = 4 and rst_i = '0' then
+          if not fits(a_vx) or not fits(a_vy) then flat_err_o <= '1'; end if;
+        end if;
+      end if;
+    end process;
+  else generate
+    flat_err_o <= '0';
+  end generate;
+
   asm_p : process(clk_i)
     variable k  : a_kind_t;
     variable nc : natural;
@@ -794,8 +844,12 @@ begin
       o_e  <= '0';
       d    := xf_q(63 downto 0);
       if a_start = '1' then
-        k       := kind_of(d);
-        nc      := ix_units(u128(d));
+        k       := K_PASS;
+        if xf_q(92) = '1' then
+          k := K_TRI;
+        end if;
+        nc      := ix_units(u128(d), G_PACK_FLAT);
+        a_flat  <= G_PACK_FLAT and xf_q(93) = '1';
         a_act   <= '1';
         a_kind  <= k;
         a_nc2   <= 2 * nc;
@@ -807,6 +861,7 @@ begin
         a_w1    <= d(63 downto 32);
         a_vn    <= 0;
         a_vreq  <= 0;
+        if G_PACK_FLAT and xf_q(93) = '1' then a_vreq <= 1; end if;
         a_vx    <= (others => (others => '0'));
         a_rc    <= (others => '0');
         a_rw    <= (others => '0');
@@ -874,11 +929,20 @@ begin
             a_ob  <= a_ob + 1;
             if G_PACK_TRI then
               a_bc <= f_bc(a_bc, a_w0(C_F_R));
-              for j in 0 to 7 loop
-                if a_bc = j then
-                  a_vreq <= vneed_pk(f_bc(j, a_w0(C_F_R)));
+              if G_PACK_FLAT and a_flat then
+                -- Beat 1 needs V1, and beat 4 already needs V2.
+                if a_bc = 0 or (a_w0(C_F_R) = '1' and a_bc < 3) then
+                  a_vreq <= 2;
+                else
+                  a_vreq <= 3;
                 end if;
-              end loop;
+              else
+                for j in 0 to 7 loop
+                  if a_bc = j then
+                    a_vreq <= vneed_pk(f_bc(j, a_w0(C_F_R)));
+                  end if;
+                end loop;
+              end if;
             else
               for j in 0 to 13 loop
                 if a_ob = j then

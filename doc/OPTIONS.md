@@ -4,6 +4,8 @@ Each option is a generic of `sgpu_core` (`firmware/common/sgpu/rtl/top/sgpu_core
 column Zybo is the value in `firmware/targets/zybo-z7-20/scripts/2025.2/sgpu_config.tcl`. The wrapper
 `zybo_sgpu_video.vhd` always sets `G_HW_SETUP`, `G_ZBUFFER`, `G_GOURAUD` and `G_HW_SORT`.
 
+- The wrappers of the other boards have the same values with these exceptions: `G_XF_B_OPEN` is 1, and `G_FAST_CLEAR`,
+  `G_XF_B_DYN` and `G_XF_WMERGE` are off.
 - An assertion stops the elaboration if a necessary option (column Needs) is missing.
 - The driver reads the registers `CAPS`, `CAPS2` and `CAPS3` and uses only the options of the bitstream. The CPU does the
   work of a missing option, or the driver counts the draw call as unsupported ([GL_PROFILE.md](GL_PROFILE.md)
@@ -37,6 +39,9 @@ column Zybo is the value in `firmware/targets/zybo-z7-20/scripts/2025.2/sgpu_con
 | `G_XF_COPY` | on | `G_HW_XFORM` | CAPS3 27 | copy descriptors: the unit copies entries of the CPU into its output list at their place in the frame (ARCHITECTURE.md 7.10) |
 | `G_XF_PORT` | on | `G_HW_XFORM` | CAPS3 28 | own AXI port of the transform unit: a job runs while the sort of the frame before runs (ARCHITECTURE.md 7.10) |
 | `G_XF_SHARE` | on | `G_XF_PORT` | CAPS3 29 | the list fetcher reads through the port of the transform unit (`sgpu_axi_rd_share`) |
+| `G_XF_B_OPEN` | 4 | `G_XF_SHARE` | – | open read bursts of the transform unit at the shared port (default 1, 0: no limit) |
+| `G_XF_B_DYN` | on | `G_XF_SHARE`, `G_XF_B_OPEN` > 1 | – | only 1 open burst while the FIFO of the list fetcher has less than 16 units (ARCHITECTURE.md 7.10) |
+| `G_XF_WMERGE` | on | `G_HW_XFORM` | – | write bursts of the transform unit of up to 64 bytes, not 16 (ARCHITECTURE.md 7.10) |
 | `G_XF_ALPHA_TEST` | on | `G_HW_XFORM` | CAPS2 29 | alpha test per triangle in the F-pass |
 | `G_XF_CLIPX`, `G_XF_CLIPLIST` | on | `G_HW_XFORM` (LIST needs CLIPX) | CAPS2 23, 15 | clip codes, list of triangles for the CPU clip |
 | `G_XF_LIGHT_SPEC` | on | `G_HW_XFORM` | CAPS2 14 | specular term |
@@ -46,8 +51,9 @@ column Zybo is the value in `firmware/targets/zybo-z7-20/scripts/2025.2/sgpu_con
 | `G_XF_FOG_EXP` | on | `G_XF_FOG` | CAPS3 21 | GL_EXP and GL_EXP2: the factor product indexes a table of 1,024 × 18 bits (one RAMB18) |
 | `G_POLY_OFFSET` | on | `G_HW_SETUP`, `G_ZBUFFER` | CAPS3 22, 23 | `GL_POLYGON_OFFSET_FILL` in the setup: factor × max depth slope + units, limited to the depth range of the vertices. The transform unit passes the field (descriptor word 55) |
 | `G_PACK_TRI` | on | `G_HW_INDEX`, `G_HW_SETUP` | CAPS3 24 | the sort writes packed triangles (3 units for Z and G, not 7), the fetcher unpacks them |
+| `G_PACK_FLAT` | on | `G_PACK_TRI`, `G_HW_XFORM` | – | small triangles with Z and one color have 2 units in the sorted list, not 3 (ARCHITECTURE.md 7.9) |
 | `G_LATE_LIMIT` | on | `G_FOUR_LINES` | CAPS3 25 | register `WALK_LIMIT`: while the line walker is late, a line keeps only the first n active objects (ARCHITECTURE.md 16.4) |
-| `G_LINE_SKIP` | on | `G_HW_SORT` | CAPS3 26 | `WALK_LIMIT` bit 16: when the active list is full, the list fetcher jumps to the first entry of the next line (ARCHITECTURE.md 16.4) |
+| `G_LINE_SKIP` | on | `G_HW_SORT` | CAPS3 26 | `WALK_LIMIT` bit 16: when the active list is full, the list fetcher jumps to the first entry of the next line (ARCHITECTURE.md 16.4). Bit 17: also when the list or the setup is too slow for a line |
 | `G_XF_TWO_SIDE` | on | `G_HW_XFORM` | CAPS2 16 | two-sided light (two banks) |
 | `G_Z_FORWARD_2` | on | `G_ZBUFFER` | CAPS 14 | forwarding of the youngest Z write per lane |
 | `G_SPLIT_COLOR` | on | – | – | color RAM in two parity banks, two ports |
@@ -65,6 +71,8 @@ column Zybo is the value in `firmware/targets/zybo-z7-20/scripts/2025.2/sgpu_con
 | `G_PATTERN` | on | `G_GOURAUD` | CAPS3 17 | procedural screen patterns (checker, stripes, grid, hatch, dots, Bayer, gradient) on textured TRAPs with a mode word in G plane 2, no RAM, a function of u/v per lane |
 | `G_COLOR_HOLD` | on | `G_SPLIT_COLOR` | – | hold register for a color write that collides with a blend read |
 | `G_LANE_HAZ` | on | `G_ZBUFFER` or `G_GOURAUD` | – | a word of the fill unit waits for an older word of the same address only if both write a common pixel |
+| `G_FAST_CLEAR` | on | – | – | the clear of a complete line takes one clock of the fill unit, not one for each word (ARCHITECTURE.md 8.1) |
+| `G_WRITE_BACK` | off | `G_FOUR_LINES`, `G_SCISSOR` | CAPS3 30 | complete pictures through the DDR memory at overload, with a lower frame rate (ARCHITECTURE.md 23). Only the wrapper of the Zybo has it |
 | `G_LB_QREG` | on | – | – | the read data of the fill port from the output registers of the line buffer RAMs (two clocks), no read register in the fill unit |
 | `G_SETUP_STREAM` | 5 | `G_HW_SETUP` | – | number of plane dividers of the streaming setup (5 or 6), 0: the setup with 3 stages. Useful with `G_PACK_TRI` |
 | `G_SETUP_FAST` | on | `G_HW_SETUP` | – | dividers skip leading zero digits |
@@ -87,4 +95,4 @@ The generics for the size and the video timing are in [ARCHITECTURE.md](ARCHITEC
 | Sort | + `G_HW_SORT` | transform, light, list |
 | Index | + `G_HW_INDEX` | transform, light, indexed list |
 | Transform | + `G_HW_XFORM` | GL state, descriptors, light set-up, clip |
-| Zybo Z7-20, ZCU106, KR260, RK7100 | all options with the value "on" in the table | the same, and no fall back for fog, stencil, logic operation, color mask, blend factors and polygon offset |
+| Zybo Z7-20, ZCU106, KR260, RK7100 | all options with the value "on" in the table (exceptions of the other boards: see above) | the same, and no fall back for fog, stencil, logic operation, color mask, blend factors and polygon offset |

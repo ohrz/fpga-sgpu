@@ -33,6 +33,11 @@
 --        order and complete; entries of skipped lines can be missing.
 --        Frames without and during a jump, fast and random slave; then a
 --        commit without a table: no jump, no 2-unit entry of a skipped line
+--    10  the slave gives no data while the walker model empties the FIFO:
+--        low_o is 1 for the last 16 units (+- 3: registers, 2-unit entries)
+--   low_o (the FIFO runs empty soon): 1 before the walker model waits for an
+--   entry in the list, 0 at the END entry, without a list and after a pause
+--   of the walker (the FIFO is full or has the end of the list).
 -------------------------------------------------------------------------------
 -- Copyright (c) 2026 by OHRZ
 -------------------------------------------------------------------------------
@@ -143,6 +148,8 @@ architecture sim of tb_sgpu_list_fetch is
   signal n_valid   : std_logic;
   signal n_entry   : entry_t;
   signal n_rd      : std_logic := '0';
+  signal low       : std_logic;
+  signal n_low, n_full : natural := 0;                  -- checks of low_o
   constant C_LINES : positive := 1080;
   signal ctab, lt_we, skip : std_logic := '0';
   signal lt_line, skip_next : unsigned(C_COORD_BITS-1 downto 0) := (others => '0');
@@ -164,6 +171,7 @@ architecture sim of tb_sgpu_list_fetch is
 
   -- slave model control
   signal fast      : boolean := false;
+  signal hold      : boolean := false;           -- no data
   signal err_req   : natural := 0;               -- SLVERR requests of the test
   signal open_cnt  : natural := 0;
 
@@ -190,7 +198,7 @@ begin
       skip_i => skip, skip_next_i => skip_next,
       list_next_i => list_next, commit_i => commit, list_max_i => list_max,
       list_active_o => list_act, pending_o => pending, swap_o => swap,
-      frame_i => frame, n_valid_o => n_valid, n_entry_o => n_entry, n_rd_i => n_rd,
+      frame_i => frame, n_valid_o => n_valid, n_entry_o => n_entry, n_rd_i => n_rd, low_o => low,
       m_araddr_o => araddr, m_arlen_o => arlen, m_arsize_o => arsize, m_arburst_o => arburst,
       m_arcache_o => arcache, m_arprot_o => arprot, m_arvalid_o => arvalid, m_arready_i => arready,
       m_rdata_i => rdata, m_rresp_i => rresp, m_rlast_i => rlast, m_rvalid_i => rvalid,
@@ -292,7 +300,7 @@ begin
             else
               r := 0.0;
             end if;
-            if r < 0.75 then
+            if r < 0.75 and not hold then
               for w in 0 to C_BYTES/4 - 1 loop
                 d(w*32+31 downto w*32) := to_word(mem((b.addr + k * C_BYTES) / 4 + w));
               end loop;
@@ -328,6 +336,7 @@ begin
     variable r      : real;
     variable t0     : time;
     variable cyc    : natural;
+    variable u, k, z : natural := 0;                    -- case 10
 
     procedure do_frame is
     begin
@@ -338,6 +347,17 @@ begin
       assert n_valid = '0' report "n_valid is 1 in the clock after the frame" severity failure;
     end procedure do_frame;
 
+    -- units before END
+    function ucount(p : words_t) return natural is
+    begin
+      for u in 0 to p'length / 4 - 1 loop
+        if to_word(p(u*4))(31 downto 24) = C_OP_END then
+          return u;
+        end if;
+      end loop;
+      return p'length / 4;
+    end function ucount;
+
     -- take n entries of list p and compare them (a transfer is n_rd = 1 and
     -- n_valid = 1 at a clock edge); with chk_end, the END entry must then
     -- stay at the head for 50 clocks
@@ -345,9 +365,23 @@ begin
       variable i  : natural := 0;
       variable u  : natural := 0;              -- unit of entry i
       variable k  : natural := 0;
+      variable z  : natural := 0;              -- clocks without an entry
       variable go : boolean;
+      variable l_end : natural := 0;           -- low_o must be 1 without an entry before this unit
     begin
+      if list_max = 0 then                     -- (with a limit low_o falls with the address of the last burst)
+        l_end := maximum(ucount(p), 8) - 8;
+      end if;
       while i < n loop
+        if i = 40 and z = 0 and k > 0 and rnd then
+          n_rd <= '0';
+          for c in 0 to 999 loop
+            wait until rising_edge(clk);
+          end loop;
+          assert low = '0' report what & ": low_o is 1 after a pause" severity failure;
+          n_full <= n_full + 1;
+          k := 0;
+        end if;
         if rnd then
           uniform(s1, s2, r);
           go := r < 0.5;
@@ -364,6 +398,11 @@ begin
             severity failure;
           u := u + units_of(p, u);
           i := i + 1;
+        end if;
+        z := 0 when n_valid = '1' else z + 1;
+        if z > 2 and u < l_end then              -- (an entry of 2 units can take 2 clocks)
+          assert low = '1' report what & ": low_o is 0 without an entry after unit " & integer'image(u) severity failure;
+          n_low <= n_low + 1;
         end if;
         k := k + 1;
         assert k < 400000 report what & ": no entry " & integer'image(i) severity failure;
@@ -384,6 +423,7 @@ begin
           assert n_valid = '1' and e_op(n_entry) = C_OP_END
             report what & ": the END entry is not at the head (clock " & integer'image(c) & ", n_valid "
                    & std_logic'image(n_valid) & ", head " & to_hstring(n_entry) & ")" severity failure;
+          assert c < 2 or low = '0' report what & ": low_o is 1 at the END entry" severity failure;
         end loop;
       end if;
     end procedure take;
@@ -402,17 +442,6 @@ begin
       end loop;
       return i;
     end function count;
-
-    -- units before END
-    function ucount(p : words_t) return natural is
-    begin
-      for u in 0 to C_MAXL / 4 - 1 loop
-        if to_word(p(u*4))(31 downto 24) = C_OP_END then
-          return u;
-        end if;
-      end loop;
-      return C_MAXL / 4;
-    end function ucount;
 
     variable lb50 : words_t(0 to 50 * 4 - 1);
 
@@ -541,6 +570,10 @@ begin
     wait for 10 * C_T;
     wait until rising_edge(clk);
     rst <= '0';
+    for c in 0 to 9 loop
+      wait until rising_edge(clk);
+      assert low = '0' report "low_o is 1 without a list" severity failure;
+    end loop;
 
     -- active list = A
     list_next <= C_MEM + C_BASE_A;
@@ -663,8 +696,39 @@ begin
       report "case 9: PASS";
     end if;
 
+    -- 10
+    fast <= false;
+    do_frame;
+    for c in 0 to 999 loop
+      wait until rising_edge(clk);
+    end loop;
+    hold <= true;
+    u    := 0;
+    k    := 0;
+    z    := 0;
+    n_rd <= '1';
+    while z < 6 loop
+      wait until rising_edge(clk);
+      z := 0 when n_valid = '1' else z + 1;
+      if n_rd = '1' and n_valid = '1' then
+        if low = '1' then
+          k := k + units_of(lb, u);
+        end if;
+        u := u + units_of(lb, u);
+      end if;
+    end loop;
+    n_rd <= '0';
+    report "case 10: " & integer'image(u) & " units in the FIFO, low_o for the last " & integer'image(k);
+    assert u > 45 and abs(k - 16) <= 3 report "case 10: level of low_o" severity failure;
+    hold <= false;
+    do_frame;
+    take(lb, nb, true, true, "case 10");
+    report "case 10: PASS";
+
     report "tb_sgpu_list_fetch: PASS (" & integer'image(to_integer(bursts_cnt)) & " bursts, "
-           & integer'image(to_integer(entries_cnt)) & " entries)";
+           & integer'image(to_integer(entries_cnt)) & " entries), low_o: " & integer'image(n_low) & " clocks without an entry, "
+           & integer'image(n_full) & " pauses";
+    assert n_low > 0 and n_full > 0 report "low_o: a case is missing" severity failure;
     done <= true;
     wait;
   end process stim;

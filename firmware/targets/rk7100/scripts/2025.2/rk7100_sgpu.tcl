@@ -30,7 +30,7 @@
 #     SGPU_CORE_MHZ   core clock, default 240 (the highest one that closes), the Zybo has 150
 #     SGPU_IMPL       implementation strategy, default Performance_ExplorePostRoutePhysOpt
 #     SGPU_<option>   1 or 0 for each option of the list "options" below, default 1 (XF_SHARE=0 is not supported here)
-#     SGPU_FILL_W 8, SGPU_MAX_ACTIVE 2048, SGPU_STENCIL_BITS 8, SGPU_SETUP_STREAM 5
+#     SGPU_FILL_W 8, SGPU_MAX_ACTIVE 2048, SGPU_STENCIL_BITS 8, SGPU_SETUP_STREAM 5, SGPU_XF_B_OPEN 1
 #-----------------------------------------------------------------------------
 
 set proj_name  rk7100_sgpu
@@ -74,7 +74,7 @@ create_bd_design design_1
 set options {HW_INDEX HW_XFORM HUD Z_FORWARD XF_PROFILE Z_PACKED XF_SHARE_MUL XF_VALPHA XF_VPIPE XF_LPIPE
   XF_DPIPE Z_FORWARD_2 ZFUNC SPLIT_COLOR FOUR_LINES COLOR_HOLD XF_ALPHA_TEST XF_CLIP XF_LIGHT_SPEC XF_LIGHT_FULL
   XF_TWO_SIDE SETUP_FAST XF_LFAST XF_LTAIL XF_COPY XF_LQUEUE XF_LAHEAD XF_FCHASE BLEND_FULL COLOR_MASK LOGIC_OP
-  SCISSOR STENCIL PATTERN XF_RASTER XF_FOG XF_FOG_EXP POLY_OFFSET PACK_TRI LATE_LIMIT LINE_SKIP LANE_HAZ
+  SCISSOR STENCIL PATTERN XF_RASTER XF_FOG XF_FOG_EXP POLY_OFFSET PACK_TRI PACK_FLAT LATE_LIMIT LINE_SKIP LANE_HAZ
   XF_PORT XF_SHARE}
 if {[envdef SGPU_XF_PORT 1] ne "1" || [envdef SGPU_XF_SHARE 1] ne "1"} {
   error "rk7100_sgpu: SGPU_XF_PORT=1 and SGPU_XF_SHARE=1 are necessary (two memory ports)"
@@ -82,6 +82,7 @@ if {[envdef SGPU_XF_PORT 1] ne "1" || [envdef SGPU_XF_SHARE 1] ne "1"} {
 set sgpu [create_bd_cell -type module -reference sgpu_axi3_video sgpu]
 set cfg [list CONFIG.G_FILL_W [envdef SGPU_FILL_W 8] CONFIG.G_MAX_ACTIVE [envdef SGPU_MAX_ACTIVE 2048] \
   CONFIG.G_STENCIL_BITS [envdef SGPU_STENCIL_BITS 8] CONFIG.G_SETUP_STREAM [envdef SGPU_SETUP_STREAM 5] \
+  CONFIG.G_XF_B_OPEN [envdef SGPU_XF_B_OPEN 1] \
   CONFIG.G_MAX_WIDTH 1920 CONFIG.G_H_ACTIVE 1920 CONFIG.G_H_FP 88 CONFIG.G_H_SYNC 44 CONFIG.G_H_BP 148 \
   CONFIG.G_V_ACTIVE 1080 CONFIG.G_V_FP 4 CONFIG.G_V_SYNC 5 CONFIG.G_V_BP 36]
 foreach o $options { lappend cfg CONFIG.G_$o [expr {[envdef SGPU_$o 1] eq "1" ? "true" : "false"}] }

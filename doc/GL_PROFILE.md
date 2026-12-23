@@ -515,7 +515,7 @@ The descriptor uses bank 7 (`VB_BASE` 7, `VB_LIMIT` 7), order mode constant (dra
 | D7 | CAPS2 | bits 19:18 encode `G_XF_MULS` 1, 3, 12, bit 20 `G_XF_LMULS` 1, 3, bits 27:24 log2 `G_XF_VSTORE`. |
 | D8 | Registers | `XF_IDX_BAD` (0x254), `XF_LOST` (0x258), `XF_OBJECTS` (0x25C), `XF_VCLKS` (0x260), `XF_FCLKS` (0x264), `IRQ` bit 2. |
 | D10 | Descriptor layout | word 0 flags are 7:0 (15:8 reserved), word 0 index type 3 = face records, word 3 = screen width and height, word 31 = color of P16 records, word 60 = rebase (bank index of record 0), word 63 = bias, word 56, 61, 62 are byte addresses with the alignment of the table. |
-| D11 | Use by sgpuGL | sgpuGL writes PNC32 records. The records of buffer objects stay in a ring (`SGPU_XF_CACHE`). The others are written for each draw call. It uses vertex light only, and no P16 records, no face records. |
+| D11 | Use by sgpuGL | sgpuGL writes PNC32 records. The records of buffer objects stay in a ring (`SGPU_XF_CACHE`). A draw call that the driver cuts into leaves of 32 triangles has its records and indices in the ring too, as long as the vertices and the visible leaves stay the same (`SGPU_MESH_KEEP`, from the second use on). The others are written for each draw call. It uses vertex light only, and no P16 records, no face records. |
 | D9 | AXI | the unit shares the AXI master of the list sort (bus switch in `sgpu_core`). It can send W beats before the AW of the same burst (allowed by AXI4). |
 | X6 | `glDepthFunc(GL_LEQUAL)` | with `G_ZFUNC` exact, else used as `GL_LESS` and counted. |
 | X7 | Specular, positional and spot lights | in the unit with `G_XF_LIGHT_SPEC` and `G_XF_LIGHT_FULL`, else software path. |

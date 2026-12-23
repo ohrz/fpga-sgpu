@@ -98,12 +98,40 @@ static int cmp_prod(int64_t a, int64_t b, int64_t c, int64_t d)
     return s1 > 0 ? m : -m;
 }
 
+/* uint64 <-> double with 32-bit conversions only (the A9 would call the library for 64-bit conversions) */
+static inline double u64d(uint64_t v)
+{
+    return (double)(uint32_t)(v >> 32) * 4294967296.0 + (double)(uint32_t)v;
+}
+
+static inline uint64_t du64(double e)   /* 0 <= e < 2^64, truncated */
+{
+    uint32_t hi = (uint32_t)(e * (1.0 / 4294967296.0));
+    double rest = e - (double)hi * 4294967296.0;
+    return ((uint64_t)hi << 32) | (uint32_t)rest;
+}
+
 /* floor(n / d) of a 128-bit n by a 64-bit d (d > 0), saturated to UINT64_MAX; r gets the remainder */
 static uint64_t divu128(struct u128 n, uint64_t d, uint64_t *r)
 {
     if (n.hi >= d) {
         *r = 0;
         return UINT64_MAX;
+    }
+    if (d < (uint64_t)1 << 60) {
+        /* The estimate of the double division: for a quotient below 2^48 its error is below 2 (four roundings of 2^-53, the
+         * floor), thus the remainder is below 3 d < 2^62 and its low 64 bits are exact. A larger quotient takes the loop. */
+        const double e = (u64d(n.hi) * 18446744073709551616.0 + u64d(n.lo)) / u64d(d);
+        if (e < 281474976710656.0) {
+            uint64_t q = du64(e);
+            int64_t rem = (int64_t)(n.lo - q * d);
+            while (rem < 0)
+                q--, rem += (int64_t)d;
+            while (rem >= (int64_t)d)
+                q++, rem -= (int64_t)d;
+            *r = (uint64_t)rem;
+            return q;
+        }
     }
     uint64_t q = 0, rem = n.hi;
     for (int i = 63; i >= 0; i--) {
@@ -116,19 +144,6 @@ static uint64_t divu128(struct u128 n, uint64_t d, uint64_t *r)
     }
     *r = rem;
     return q;
-}
-
-/* uint64 <-> double with 32-bit conversions only (the A9 would call the library for 64-bit conversions) */
-static inline double u64d(uint64_t v)
-{
-    return (double)(uint32_t)(v >> 32) * 4294967296.0 + (double)(uint32_t)v;
-}
-
-static inline uint64_t du64(double e)   /* 0 <= e < 2^64, truncated */
-{
-    uint32_t hi = (uint32_t)(e * (1.0 / 4294967296.0));
-    double rest = e - (double)hi * 4294967296.0;
-    return ((uint64_t)hi << 32) | (uint32_t)rest;
 }
 
 /* floor(p / d) and the remainder for p, d < 2^63, exactly. The A9 has no integer divide: the software 64-bit division

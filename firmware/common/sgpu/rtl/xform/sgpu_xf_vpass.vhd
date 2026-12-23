@@ -30,10 +30,15 @@
 --        and P.
 --   The output is the OUT16 record (x, y, z, premultiplied front color)
 --   and the back color, or {0x80000000, reason, 0, 0} for an invalid
---   vertex, with the counters of the record. One record at a time: about
---   12 / G_MULS + 40 clocks for each vertex.
---   G_LPIPE (with G_VPIPE): the three stages do not wait for the light; the
---   colors of the vertices come in order, a FIFO of 4 entries holds them up
+--   vertex, with the counters of the record. Without G_VPIPE one record at
+--   a time: about 12 / G_MULS + 40 clocks for each vertex.
+--   G_VPIPE: the stages work on different vertices: A (M), B (the checks and
+--   the shifts), D (the division), C (sx, sy, zn) and E (the depth, the
+--   record). The checks of the next vertex run during the division, thus a
+--   vertex takes 14 clocks (the start and 13 steps of the division; with fog
+--   15: the matrix stage with G_MULS = 3).
+--   G_LPIPE (with G_VPIPE): the stages do not wait for the light; the
+--   colors of the vertices come in order, a FIFO of 16 entries holds them up
 --   to the output.
 --   Timing (150 MHz on the XC7Z020-1): the matrix products go through two
 --   adder stages (the sum of three lanes) before the row accumulator, and
@@ -121,8 +126,9 @@ architecture rtl of sgpu_xf_vpass is
   constant VMAX   : integer  := 8192 * 16 - 1;
 
   type matrix_state_t is (A_IDLE, S_MAT, S_MATW, S_SAT, A_OUT);
-  type divide_state_t is (B_IDLE, S_P0, S_P0B, S_INV, S_P1, S_D0, S_D1, S_D2, B_OUT);
-  type project_state_t is (C_IDLE, S_X, S_XW, S_DZ, S_DZW, S_DZC, S_FIN, S_OUT);
+  type divide_state_t is (B_IDLE, S_P0, S_P0B, S_P1, S_D0, S_D1, S_D2);
+  type project_state_t is (C_IDLE, S_X, S_XW);
+  type depth_state_t is (E_IDLE, S_DZ, S_DZW, S_DZC, S_FIN, S_OUT);
   -- clocks from the last product of the multipliers to the accumulator: two adder stages, then the low and
   -- the high half of the accumulator
   constant C_ACC  : natural  := 3;
@@ -131,8 +137,9 @@ architecture rtl of sgpu_xf_vpass is
   signal st_a : matrix_state_t := A_IDLE;
   signal st_b : divide_state_t := B_IDLE;
   signal st_c : project_state_t := C_IDLE;
+  signal st_e : depth_state_t := E_IDLE;
   attribute fsm_encoding : string;
-  attribute fsm_encoding of st_a, st_b, st_c : signal is "one_hot";
+  attribute fsm_encoding of st_a, st_b, st_c, st_e : signal is "one_hot";
 
   type q_arr is array (0 to 2) of signed(G_COORD_W-1 downto 0);
   type h_arr is array (0 to 4) of unsigned(32 downto 0);   -- a half of a row accumulator (row 4: fog)
@@ -164,7 +171,7 @@ architecture rtl of sgpu_xf_vpass is
   -- flags of S_P0, shift of S_P1 to S_D2, flags of S_DZW
   signal f_w0, f_near, f_far : boolean := false;
   signal f_gxh, f_gxl, f_gyh, f_gyl : boolean := false;   -- guard band: x > g, x < -g, y > g, y < -g
-  signal sh     : natural range 0 to 46 := 0;         -- 47 - bl: the result of the shifter is (value << sh) >> 23
+  signal sh     : natural range 0 to 47 := 0;         -- 47 - bl (47: an invalid vertex): the result of the shifter is (value << sh) >> 23
   signal sh_in  : signed(47 downto 0);
   signal sh_out : signed(39 downto 0);
   signal d_lo, d_hi : boolean := false;
@@ -183,11 +190,14 @@ architecture rtl of sgpu_xf_vpass is
   signal xs, ys, zs : signed(39 downto 0) := (others => '0');
   signal mw     : unsigned(23 downto 0) := (others => '0');
   signal d_start : std_logic := '0';
-  signal d_busy : std_logic;
   signal d_q    : std_logic_vector(25 downto 0);
-  signal rcp    : signed(32 downto 0) := (others => '0');
-  signal xs_c, ys_c, zs_c : signed(39 downto 0);
-  signal rcp_c : signed(32 downto 0);
+  -- the division D: d_t clocks up to its end, d_rdy: its vertex waits for the projection C
+  constant C_DIV : positive := 14;                    -- the start and 13 steps
+  signal d_t    : natural range 0 to C_DIV := 0;
+  signal d_rdy  : std_logic := '0';
+  signal d_go, d_give, a_give : std_logic;
+  signal xs_c, ys_c, zs_c : signed(39 downto 0) := (others => '0');
+  signal rcp_c : signed(32 downto 0) := (others => '0');
   signal x_v    : std_logic := '0';
   signal x_tag  : std_logic_vector(1 downto 0) := (others => '0');
   signal x_a    : signed(39 downto 0) := (others => '0');
@@ -205,9 +215,20 @@ architecture rtl of sgpu_xf_vpass is
 
   signal l_have : std_logic := '0';
   signal cf, cb : std_logic_vector(23 downto 0) := (others => '0');
-  type cfifo_t is array (0 to 3) of std_logic_vector(47 downto 0);
-  signal c_mem  : cfifo_t := (others => (others => '0'));       -- G_LPIPE: the colors (at most 3 vertices)
-  signal c_wp, c_rp : unsigned(1 downto 0) := (others => '0');
+  type cfifo_t is array (0 to 15) of std_logic_vector(47 downto 0);
+  signal c_mem  : cfifo_t := (others => (others => '0'));       -- G_LPIPE: the colors (at most 9 vertices)
+  signal c_wp, c_rp : unsigned(3 downto 0) := (others => '0');
+  -- G_LPIPE: the queue of the records that wait for their color (4 records; thus A to E work on the next vertices
+  -- while the light is late): x 84:67, y 66:49, z 48:17, why 16:14, far 13, alpha 12:5, ovf_mat 4:2, ovf_in 1:0. With
+  -- why /= 0 the field y has the clip code (14:8 of the word y)
+  type pq_t is array (0 to 3) of std_logic_vector(84 downto 0);
+  signal pq     : pq_t := (others => (others => '0'));
+  attribute ram_style : string;
+  attribute ram_style of pq : signal is "distributed";
+  signal pq_wp, pq_rp : unsigned(1 downto 0) := (others => '0');
+  signal pq_n   : natural range 0 to 4 := 0;
+  signal pq_q   : std_logic_vector(84 downto 0);
+  signal pq_v   : std_logic := '0';                     -- the head and its color are there (two clocks after a take)
   signal c_q    : std_logic_vector(47 downto 0);
   signal ovf_in : unsigned(1 downto 0) := (others => '0');
   signal ovf_mat : unsigned(2 downto 0) := (others => '0');
@@ -217,24 +238,23 @@ architecture rtl of sgpu_xf_vpass is
     ovf_in : unsigned(1 downto 0);
     ovf_mat : unsigned(2 downto 0);
   end record;
-  signal meta_a, meta_b, meta_c : vertex_meta_t;
+  signal meta_a, meta_b, meta_d, meta_c, meta_e : vertex_meta_t;
   signal va : unsigned(7 downto 0) := (others => '0');
   signal why_b : unsigned(2 downto 0) := (others => '0');
   signal far_b : std_logic := '0';
-  signal why    : unsigned(2 downto 0) := (others => '0');
-  signal clip_b, clip_c : std_logic_vector(6 downto 0) := (others => '0');
-  signal far    : std_logic := '0';
+  signal why_d, why_c, why : unsigned(2 downto 0) := (others => '0');      -- why, far, clip_e: the stage E
+  signal clip_b, clip_d, clip_c, clip_e : std_logic_vector(6 downto 0) := (others => '0');
+  signal far_d, far_c, far : std_logic := '0';
   signal o_x, o_y, o_z : std_logic_vector(31 downto 0) := (others => '0');
   signal l_start : std_logic := '0';
   signal l_en   : std_logic := '0';
   signal l_n : std_logic_vector(47 downto 0) := (others => '0');
   signal l_cv   : std_logic_vector(31 downto 0) := (others => '0');
-  signal input_ready : std_logic;
+  signal input_ready, busy_x : std_logic;               -- busy_x: a vertex in B, D, C or E
   signal a3_first : std_logic_vector(0 to NG-1) := (others => '0');
   type col_t is array (0 to 3) of signed(31 downto 0);
   type rows_t is array (0 to 2) of col_t;
   signal mt     : col_t := (others => (others => '0'));
-  attribute ram_style : string;
   attribute ram_style of mt : signal is "distributed";
   attribute ram_style of c_mem : signal is "distributed";
   signal m_col  : a_arr3;                             -- column c at row m_step (G_MULS = 3)
@@ -253,7 +273,7 @@ architecture rtl of sgpu_xf_vpass is
   attribute rom_style : string;
   attribute rom_style of fog_rom : signal is "block";
   signal fz_q   : std_logic_vector(17 downto 0) := (others => '0');
-  signal fz_lin : unsigned(8 downto 0) := (others => '0');
+  signal fz_lin : signed(42 downto 0) := (others => '0');       -- a - t, clamped in the next clock
   signal fz_m   : unsigned(1 downto 0) := (others => '0');
 
   -- the translation (column 3) of row r: the matrix, or the fog row
@@ -343,18 +363,25 @@ begin
       neg_i   => "0",
       num_i   => std_logic_vector(shift_left(to_unsigned(1, 50), 47)),
       d1_i    => shift_left(resize(mw, 50), 24),
-      busy_o  => d_busy,
+      busy_o  => open,
       q_o     => d_q);
 
   -- The descriptor remains stable until all vertices of the job retire.
   -- With pipelining enabled, these registers belong to the receiving stage;
   -- a blocked stage keeps both its arithmetic state and the vertex metadata.
+  --   A -> B  with a_give: B is free, or in its last clock (S_D2 reads zc only)
+  --   B -> D  with d_go: the values of D (x, y, z, metadata) follow in S_D0 to S_D2, when the vertex before has
+  --           left D: d_go comes one clock before the end of its division only if C is free
+  --   D -> C  with d_give, C -> E at the end of S_XW
   meta_a <= (cf, cb, va, ovf_in, ovf_mat);
+  a_give <= '1' when st_a = A_OUT and (G_LPIPE or l_have = '1') and (st_b = B_IDLE or st_b = S_D2) else '0';
+  d_give <= '1' when d_rdy = '1' and st_c = C_IDLE else '0';
+  d_go   <= '1' when st_b = S_P1 and ((d_t = 0 and d_rdy = '0') or (d_t <= 1 and st_c = C_IDLE)) else '0';
   pipeline_g : if G_VPIPE generate
     transfer : process(clk_i)
     begin
       if rising_edge(clk_i) then
-        if st_a = A_OUT and (G_LPIPE or l_have = '1') and st_b = B_IDLE then
+        if a_give = '1' then
           hc_b <= hc;
           hc3n_b <= -resize(hc(3), 49);
           w_pos_b <= '0';
@@ -363,12 +390,14 @@ begin
           end if;
           meta_b <= meta_a;
         end if;
-        if st_b = B_OUT and st_c = C_IDLE then
-          xs_c <= xs;
-          ys_c <= ys;
-          zs_c <= zs;
-          rcp_c <= rcp;
-          meta_c <= meta_b;
+        if st_b = S_D0 then
+          meta_d <= meta_b;
+        end if;
+        if d_give = '1' then
+          meta_c <= meta_d;
+        end if;
+        if st_c = S_XW and st_e = E_IDLE then
+          meta_e <= meta_c;
         end if;
       end if;
     end process;
@@ -376,11 +405,10 @@ begin
     hc_b <= hc;
     hc3n_b <= -resize(hc(3), 49);
     w_pos_b <= '1' when hc(3) > 0 else '0';
-    xs_c <= xs;
-    ys_c <= ys;
-    zs_c <= zs;
-    rcp_c <= rcp;
+    meta_b <= meta_a;
+    meta_d <= meta_a;
     meta_c <= meta_a;
+    meta_e <= meta_a;
   end generate pipeline_g;
 
   -- the translation column (one read port in each accumulator stage, G_MULS = 3)
@@ -429,6 +457,7 @@ begin
 
   proc : process(clk_i)
     variable vlo, vhi : h_arr;
+    variable v_pn  : integer range 0 to 5;
     variable t34   : unsigned(33 downto 0);
     variable base_lo, base_hi : unsigned(32 downto 0);
     variable item  : natural;
@@ -447,7 +476,8 @@ begin
       x_v     <= '0';
       -- G_FOG: the fog factor f = clamp(a - ((min(|e| >> dsh, 2^24 - 1) k) >> sh), 0, 256) of the eye z e
       -- (sgpu_xf_fog_f): 1. |e|, 2. the shift and the saturation, 3., 4. the product, 5. the shift, 6. f.
-      -- G_FOG_EXP: 6. also the table entry min(t, 1023) and the mode, 7. f of the mode
+      -- G_FOG_EXP: 6. a - t, the table entry min(t, 1023) and the mode, 7. f of the mode (the clamp of a - t is
+      -- here, timing round 2026-12-22)
       if G_FOG then
         fz(0) <= '0';
         fz(1 to 6) <= fz(0 to 5);
@@ -465,6 +495,10 @@ begin
         fz_p2 <= fz_p1;
         fz_t  <= shift_right(fz_p2, to_integer(obj_i.fog_sh));
         fzv := resize(obj_i.fog_a, 43) - signed(resize(fz_t, 43));
+        fz_lin <= fzv;
+        if G_FOG_EXP then
+          fzv := fz_lin;
+        end if;
         if fzv < 0 then
           fzl := (others => '0');
         elsif fzv > 256 then
@@ -476,7 +510,6 @@ begin
           fog_v_o <= fz(5);
           fog_f_o <= fzl;
         else
-          fz_lin <= fzl;
           fz_m   <= obj_i.fog_mode;
           if fz_t > 1023 then
             fz_q <= fog_rom(1023);
@@ -487,12 +520,13 @@ begin
           case fz_m is
             when "01"   => fog_f_o <= unsigned(fz_q(8 downto 0));
             when "10"   => fog_f_o <= unsigned(fz_q(17 downto 9));
-            when others => fog_f_o <= fz_lin;
+            when others => fog_f_o <= fzl;
           end case;
         end if;
       end if;
       d_start <= '0';
       l_start <= '0';
+      v_pn    := pq_n;
 
       if l_done_i = '1' then
         l_have <= '1';
@@ -718,10 +752,9 @@ begin
             st_b <= S_P0;
           end if;
 
-        when A_OUT =>
-          if (G_LPIPE or l_have = '1') and st_b = B_IDLE then
+        when A_OUT =>                      -- (a_give: st_b goes to S_P0 below)
+          if a_give = '1' then
             st_a <= A_IDLE;
-            st_b <= S_P0;
           end if;
       end case;
 
@@ -763,66 +796,72 @@ begin
             else
               zc    <= hc_b(2);
             end if;
-            -- shift s = bl - 24 (w > 0: bl 1 .. 47)
-            sh   <= 47 - bl;
-            st_b <= S_P1;
-          else
-            st_b <= S_INV;
           end if;
-
-        when S_INV =>                      -- (the clip code is complete in the next clock)
-          if G_VPIPE then
-            st_b <= B_OUT;
-          else
-            st_b <= B_IDLE;
-            st_c <= S_FIN;
-            why <= why_b;
-            far <= '1' when why_b = "100" else '0';
-          end if;
+          -- shift s = bl - 24 (w > 0: bl 1 .. 47)
+          sh   <= 47 - bl;
+          st_b <= S_P1;
 
         when S_P1 =>                       -- one shifter: w here, x, y and z while the divider works
-          mw   <= unsigned(sh_out(23 downto 0));
-          st_b <= S_D0;
+          if d_go = '1' then
+            mw      <= unsigned(sh_out(23 downto 0));
+            d_start <= '1';
+            st_b    <= S_D0;
+          end if;
 
-        when S_D0 =>
-          d_start <= '1';
-          xs      <= sh_out;
-          st_b    <= S_D1;
+        when S_D0 =>                       -- (the clip code is complete)
+          xs     <= sh_out;
+          why_d  <= why_b;
+          far_d  <= far_b;
+          clip_d <= clip_b;
+          st_b   <= S_D1;
 
         when S_D1 =>
           ys   <= sh_out;
           st_b <= S_D2;
 
         when S_D2 =>
-          zs <= sh_out;
-          if d_busy = '0' then
-            rcp <= signed(resize(unsigned(d_q), 33));
-            if G_VPIPE then
-              st_b <= B_OUT;
-            else
-              st_b <= B_IDLE;
-              st_c <= S_X;
-              x_step <= 0;
-              got <= (others => '0');
-              why <= "000";
-              far <= far_b;
-            end if;
-          end if;
-
-        when B_OUT =>
-          if st_c = C_IDLE then
-            st_b <= B_IDLE;
-            st_c <= S_X when why_b = "000" else S_FIN;
-            x_step <= 0;
-            got <= (others => '0');
-            why <= why_b;
-            far <= '1' when why_b = "100" else far_b;
-          end if;
+          zs   <= sh_out;
+          st_b <= B_IDLE;
       end case;
+      if a_give = '1' then
+        st_b <= S_P0;
+      end if;
+
+      -- the division: an invalid vertex does not wait for it, only for its metadata
+      if d_t /= 0 then
+        d_t <= d_t - 1;
+      end if;
+      if d_give = '1' then
+        d_rdy <= '0';
+      end if;
+      if d_t = 1 then
+        d_rdy <= '1';
+      end if;
+      if d_go = '1' then
+        d_t <= C_DIV;
+        if why_b /= "000" then
+          d_t <= 2;
+        end if;
+      end if;
 
       case st_c is
         when C_IDLE =>
-          null;
+          if d_give = '1' then
+            xs_c   <= xs;
+            ys_c   <= ys;
+            zs_c   <= zs;
+            rcp_c  <= signed(resize(unsigned(d_q), 33));
+            why_c  <= why_d;
+            far_c  <= far_d;
+            clip_c <= clip_d;
+            x_step <= 0;
+            got(2 downto 0) <= "000";
+            st_c   <= S_X;
+            if why_d /= "000" then
+              st_c <= S_XW;
+            end if;
+          end if;
+
         when S_X =>
           x_v   <= '1';
           x_tag <= std_logic_vector(to_unsigned(x_step, 2));
@@ -838,28 +877,47 @@ begin
             x_step <= x_step + 1;
           end if;
 
-        when S_XW =>
-          if got(2 downto 0) = "111" then
-            if sx < VMIN or sx > VMAX or sy < VMIN or sy > VMAX then
-              why <= "011";
-              st_c <= S_FIN;
-            else
-              st_c <= S_DZ;
+        when S_XW =>                       -- to the stage E below
+          if st_e = E_IDLE and (got(2 downto 0) = "111" or why_c /= "000") then
+            st_c <= C_IDLE;
+          end if;
+      end case;
+
+      case st_e is
+        when E_IDLE =>
+          why    <= why_c;
+          far    <= far_c;
+          clip_e <= clip_c;
+          o_x    <= std_logic_vector(sx(31 downto 0));
+          o_y    <= std_logic_vector(sy(31 downto 0));
+          got(3) <= '0';
+          if st_c = S_XW then
+            if why_c /= "000" then
+              if why_c = "100" then
+                far <= '1';
+              end if;
+              st_e <= S_FIN;
+            elsif got(2 downto 0) = "111" then
+              st_e <= S_DZ;
+              if sx < VMIN or sx > VMAX or sy < VMIN or sy > VMAX then
+                why  <= "011";
+                st_e <= S_FIN;
+              end if;
             end if;
           end if;
 
-        when S_DZ =>
+        when S_DZ =>                       -- (C has left S_XW one clock before: the multiplier is free)
           x_v   <= '1';
           x_tag <= "11";
           x_a   <= resize(obj_i.dzs, 40);
           x_b   <= resize(zn, 33);
-          st_c  <= S_DZW;
+          st_e  <= S_DZW;
 
         when S_DZW =>
           if got(3) = '1' then
             d_lo <= dz < signed(resize(obj_i.dmin, 64));
             d_hi <= dz > signed(resize(obj_i.dmax, 64));
-            st_c <= S_DZC;
+            st_e <= S_DZC;
           end if;
 
         when S_DZC =>
@@ -868,29 +926,49 @@ begin
           elsif d_hi then
             dz <= signed(resize(obj_i.dmax, 64));
           end if;
-          st_c <= S_FIN;
+          st_e <= S_FIN;
 
         when S_FIN =>
-          if (G_LPIPE and c_wp /= c_rp) or (not G_LPIPE and (G_VPIPE or l_have = '1')) then
+          if G_VPIPE or l_have = '1' then
+            o_z <= std_logic_vector(dz(31 downto 0));
             if why /= "000" then
               o_x <= x"80000000";
               o_y <= std_logic_vector(resize(why, 32));
-              if G_CLIPX and obj_i.clip = '1' then o_y(14 downto 8) <= clip_c; end if;
+              if G_CLIPX and obj_i.clip = '1' then o_y(14 downto 8) <= clip_e; end if;
               o_z <= (others => '0');
-            else
-              o_x <= std_logic_vector(sx(31 downto 0));
-              o_y <= std_logic_vector(sy(31 downto 0));
-              o_z <= std_logic_vector(dz(31 downto 0));
             end if;
-            st_c <= S_OUT;
+            st_e <= S_OUT;
           end if;
 
         when S_OUT =>
-          if out_ready_i = '1' then
+          if G_LPIPE then
+            if pq_n /= 4 then
+              if why = "000" then
+                pq(to_integer(pq_wp))(84 downto 49) <= o_x(17 downto 0) & o_y(17 downto 0);
+              else
+                pq(to_integer(pq_wp))(84 downto 49) <= (35 downto 15 => '0') & o_y(14 downto 0);
+              end if;
+              pq(to_integer(pq_wp))(48 downto 0) <= o_z & std_logic_vector(why) & far & std_logic_vector(meta_e.alpha)
+                                                    & std_logic_vector(meta_e.ovf_mat) & std_logic_vector(meta_e.ovf_in);
+              pq_wp <= pq_wp + 1;
+              st_e  <= E_IDLE;
+              v_pn  := v_pn + 1;
+            end if;
+          elsif out_ready_i = '1' then
             c_rp <= c_rp + 1;
-            st_c <= C_IDLE;
+            st_e <= E_IDLE;
           end if;
       end case;
+      if G_LPIPE and out_ready_i = '1' and pq_v = '1' then
+        c_rp  <= c_rp + 1;
+        pq_rp <= pq_rp + 1;
+        v_pn  := v_pn - 1;
+      end if;
+      pq_n <= v_pn;
+      pq_v <= '0';
+      if pq_n /= 0 and c_wp /= c_rp and not (out_ready_i = '1' and pq_v = '1') then
+        pq_v <= '1';
+      end if;
 
       if G_VPIPE and restart_wait > 0 then
         restart_wait <= restart_wait - 1;
@@ -900,11 +978,18 @@ begin
           fz <= (others => '0');
           fog_v_o <= '0';
         end if;
-        c_wp <= "00";
-        c_rp <= "00";
+        c_wp <= "0000";
+        c_rp <= "0000";
+        pq_wp <= "00";
+        pq_rp <= "00";
+        pq_n  <= 0;
+        pq_v  <= '0';
         st_a <= A_IDLE;
         st_b <= B_IDLE;
         st_c <= C_IDLE;
+        st_e <= E_IDLE;
+        d_t   <= 0;
+        d_rdy <= '0';
         if G_VPIPE then
           -- Drain the multiplier and the three matrix accumulation stages
           -- while no new vertex can use their state.
@@ -970,38 +1055,48 @@ begin
         end if;
       end if;
     end process;
-    transfer_g : if G_VPIPE generate
-      process(clk_i)
-      begin
-        if rising_edge(clk_i) and st_b = B_OUT and st_c = C_IDLE then
-          clip_c <= clip_b;
-        end if;
-      end process;
-    else generate
-      clip_c <= clip_b;
-    end generate;
   end generate clip_g;
 
   input_ready <= '1' when st_a = A_IDLE and
-    ((G_VPIPE and restart_wait = 0 and (not G_LPIPE or l_ready_i = '1')) or (not G_VPIPE and st_b = B_IDLE and st_c = C_IDLE)) else '0';
+    ((G_VPIPE and restart_wait = 0 and (not G_LPIPE or l_ready_i = '1')) or (not G_VPIPE and busy_x = '0')) else '0';
   in_ready_o  <= input_ready;
-  busy_o      <= '1' when st_a /= A_IDLE or st_b /= B_IDLE or st_c /= C_IDLE else '0';
+  busy_x      <= '1' when st_b /= B_IDLE or d_t /= 0 or d_rdy = '1' or st_c /= C_IDLE or st_e /= E_IDLE else '0';
+  busy_o      <= '1' when st_a /= A_IDLE or busy_x = '1' else '0';
   l_start_o   <= l_start;
   l_en_o      <= l_en;
   l_n_o       <= l_n;
   l_cv_o      <= l_cv;
-  out_valid_o <= '1' when st_c = S_OUT else '0';
-  out_x_o     <= o_x;
-  out_y_o     <= o_y;
-  out_z_o     <= o_z;
-  c_q         <= c_mem(to_integer(c_rp)) when G_LPIPE else meta_c.cf & meta_c.cb;
-  out_cf_o    <= c_q(47 downto 24) when why = "000" else (others => '0');
-  out_cb_o    <= c_q(23 downto 0) when why = "000" else (others => '0');
-  out_alpha_o <= meta_c.alpha;
-  out_bad_o   <= '0' when why = "000" else '1';
-  st_ovf_in_o  <= meta_c.ovf_in;
-  st_ovf_mat_o <= meta_c.ovf_mat;
-  st_why_o     <= why(1 downto 0);
-  st_far_o     <= far;
+  c_q         <= c_mem(to_integer(c_rp)) when G_LPIPE else meta_e.cf & meta_e.cb;
+  pq_q        <= pq(to_integer(pq_rp));
+  outq_g : if G_LPIPE generate
+    signal ok : boolean;
+  begin
+    ok           <= pq_q(16 downto 14) = "000";
+    out_valid_o  <= pq_v;
+    out_x_o      <= std_logic_vector(resize(signed(pq_q(84 downto 67)), 32)) when ok else x"80000000";
+    out_y_o      <= std_logic_vector(resize(signed(pq_q(66 downto 49)), 32));
+    out_z_o      <= pq_q(48 downto 17);
+    out_cf_o     <= c_q(47 downto 24) when ok else (others => '0');
+    out_cb_o     <= c_q(23 downto 0) when ok else (others => '0');
+    out_alpha_o  <= unsigned(pq_q(12 downto 5));
+    out_bad_o    <= '0' when ok else '1';
+    st_ovf_in_o  <= unsigned(pq_q(1 downto 0));
+    st_ovf_mat_o <= unsigned(pq_q(4 downto 2));
+    st_why_o     <= unsigned(pq_q(15 downto 14));
+    st_far_o     <= pq_q(13);
+  else generate
+    out_valid_o  <= '1' when st_e = S_OUT else '0';
+    out_x_o      <= o_x;
+    out_y_o      <= o_y;
+    out_z_o      <= o_z;
+    out_cf_o     <= c_q(47 downto 24) when why = "000" else (others => '0');
+    out_cb_o     <= c_q(23 downto 0) when why = "000" else (others => '0');
+    out_alpha_o  <= meta_e.alpha;
+    out_bad_o    <= '0' when why = "000" else '1';
+    st_ovf_in_o  <= meta_e.ovf_in;
+    st_ovf_mat_o <= meta_e.ovf_mat;
+    st_why_o     <= why(1 downto 0);
+    st_far_o     <= far;
+  end generate outq_g;
 
 end architecture rtl;

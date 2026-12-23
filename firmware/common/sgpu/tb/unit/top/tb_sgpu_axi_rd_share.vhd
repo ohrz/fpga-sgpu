@@ -11,7 +11,11 @@
 --       beat number),
 --     - an address that waits for ready does not change and stays valid,
 --     - the number of open bursts is at most 2**G_OPEN_LOG2, and that of master b at most G_B_OPEN (if not 0),
---     - master a wins when both ask in a free clock.
+--     - master a wins when both ask in a free clock,
+--     - a new address of master b comes to the port if, and only if, master b is below its limit (G_B_DYN: 1 in the clock
+--       after a_low = 1, else G_B_OPEN) and the port is free for it,
+--     - the run ends (a time-out of 200 clocks for each burst).
+--   G_B_DYN: a_low changes at random (G_LOW = 0), or is always 1 (1) or 0 (2).
 --   G_B_BURSTS = 0: only master a (the port is then as without the block).
 -------------------------------------------------------------------------------
 library ieee;
@@ -24,9 +28,12 @@ entity tb_sgpu_axi_rd_share is
     G_SEED      : positive := 1;
     G_OPEN_LOG2 : positive := 2;
     G_B_OPEN    : natural  := 1;
+    G_B_DYN     : boolean  := false;
+    G_LOW       : natural  := 0;
     G_A_BURSTS  : natural  := 3000;
     G_B_BURSTS  : natural  := 3000;
-    G_GAP       : natural  := 30        -- percent of the clocks without ready or data
+    G_GAP       : natural  := 30;       -- percent of the clocks without ready or data
+    G_OUT_DIR   : string   := "."       -- not used (the make flow gives it to each bench)
     );
 end entity tb_sgpu_axi_rd_share;
 
@@ -50,20 +57,86 @@ architecture sim of tb_sgpu_axi_rd_share is
   signal m_rdata : std_logic_vector(63 downto 0) := (others => '0');
   signal a_first : natural := 0;
   signal open_max : natural := 0;
+  signal a_low : std_logic := '0';
 begin
   clk <= not clk after C_T / 2 when not fin;
   rst <= '0' after 5 * C_T;
 
   dut : entity work.sgpu_axi_rd_share
-    generic map (G_OPEN_LOG2 => G_OPEN_LOG2, G_B_OPEN => G_B_OPEN)
+    generic map (G_OPEN_LOG2 => G_OPEN_LOG2, G_B_OPEN => G_B_OPEN, G_B_DYN => G_B_DYN)
     port map (
       clk_i => clk, rst_i => rst,
       a_araddr_i => mq(0).araddr, a_arlen_i => mq(0).arlen, a_arvalid_i => mq(0).arvalid,
-      a_arready_o => arready(0), a_rvalid_o => rvalid(0),
+      a_arready_o => arready(0), a_rvalid_o => rvalid(0), a_low_i => a_low,
       b_araddr_i => mq(1).araddr, b_arlen_i => mq(1).arlen, b_arvalid_i => mq(1).arvalid,
       b_arready_o => arready(1), b_rvalid_o => rvalid(1),
       m_araddr_o => m_araddr, m_arlen_o => m_arlen, m_arvalid_o => m_arvalid, m_arready_i => m_arready,
       m_rlast_i => m_rlast, m_rvalid_i => m_rvalid);
+
+  low : process
+    variable s1 : positive := G_SEED + 77;
+    variable s2 : positive := 9;
+    variable r : real;
+  begin
+    a_low <= '1' when G_LOW = 1 else '0';
+    if G_LOW /= 0 then wait; end if;
+    while not fin loop
+      uniform(s1, s2, r);
+      for i in 0 to integer(r * r * 60.0) loop wait until rising_edge(clk) or fin; end loop;
+      a_low <= not a_low;
+    end loop;
+    wait;
+  end process low;
+
+  watch : process
+  begin
+    wait until fin for (G_A_BURSTS + G_B_BURSTS + 1000) * 200 * C_T;
+    assert fin report "the run does not end" severity failure;
+    wait;
+  end process watch;
+
+  -- the limit of master b, with counters of the clocks as the port has them
+  limit : process(clk, fin)
+    type own_t is array (0 to 255) of boolean;
+    variable own : own_t;
+    variable w, r, b_n, lim, clks : natural := 0;
+    variable held : boolean := false;
+    variable low_d : std_logic := '0';
+    variable over, waits : natural := 0;
+  begin
+    if rising_edge(clk) and rst = '0' then
+      clks := clks + 1;
+      lim := G_B_OPEN;
+      if G_B_OPEN = 0 then lim := 1000; end if;
+      if G_B_DYN and low_d = '1' then lim := 1; end if;
+      if clks > 10 then
+        if m_arvalid = '1' and m_araddr(30) = '1' and not held then
+          assert b_n < lim report "limit: a new address of master b with " & integer'image(b_n) & " open bursts, the limit is "
+            & integer'image(lim) severity failure;
+        end if;
+        assert m_arvalid = '1' or mq(0).arvalid = '1' or mq(1).arvalid = '0' or b_n >= lim or w - r >= 2**G_OPEN_LOG2
+          report "limit: an address of master b waits below the limit" severity failure;
+      end if;
+      if b_n > lim then over := over + 1; end if;                    -- the limit fell with more bursts open
+      if held and m_araddr(30) = '1' and b_n >= lim then waits := waits + 1; end if;   -- and with an address that waits
+      if m_arvalid = '1' and m_arready = '1' then
+        own(w mod 256) := m_araddr(30) = '1';
+        w := w + 1;
+        if m_araddr(30) = '1' then b_n := b_n + 1; end if;
+      end if;
+      if m_rvalid = '1' and m_rlast = '1' then
+        if own(r mod 256) then b_n := b_n - 1; end if;
+        r := r + 1;
+      end if;
+      held  := m_arvalid = '1' and m_arready = '0';
+      low_d := a_low;
+    end if;
+    if fin'event and fin and G_B_DYN then
+      report "limit: above the limit in " & integer'image(over) & " clocks, an address waited at the limit in "
+        & integer'image(waits) & " clocks";
+      assert G_LOW /= 0 or G_B_BURSTS = 0 or G_GAP = 0 or (over > 0 and waits > 0) report "limit: a case is missing" severity failure;
+    end if;
+  end process limit;
 
   -- the two masters
   masters_g : for k in 0 to 1 generate
@@ -186,7 +259,7 @@ begin
     assert both = a_won report "master a did not win " & integer'image(both - a_won) & " of " & integer'image(both) severity failure;
     report "tb_sgpu_axi_rd_share: PASS seed " & integer'image(G_SEED) & ", bursts " & integer'image(q_w)
            & ", both asked " & integer'image(both) & ", most open bursts " & integer'image(omax) & ", of master b " & integer'image(bmax);
-    assert G_B_BURSTS = 0 or bmax = G_B_OPEN or (G_B_OPEN = 0 and bmax > 1) report "master b did not reach its limit" severity failure;
+    assert G_B_BURSTS = 0 or bmax = G_B_OPEN or (G_B_DYN and G_LOW = 1 and bmax = 1) or (G_B_OPEN = 0 and bmax > 1) report "master b did not reach its limit" severity failure;
     fin <= true;
     wait;
   end process slave;

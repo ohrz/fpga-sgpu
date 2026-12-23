@@ -414,6 +414,10 @@ unsigned sgpu_tri_unpack(struct sgpu_entry out[SGPU_TRI_MAX_UNITS], const struct
  * compare lists of both formats. dst has space for units. Returns the units in dst. */
 size_t sgpu_list_pack(struct sgpu_entry *dst, const struct sgpu_entry *src, size_t units);
 
+/* Copies the sorted list src of the hardware (units, with or without END) to dst with each PFLAT (G_PACK_FLAT) as its PTRI,
+ * RGB2 = 0. dst NULL: only the length. Returns the units of dst (at most 3 * units / 2). */
+size_t sgpu_list_unflat(struct sgpu_entry *dst, const struct sgpu_entry *src, size_t units);
+
 /* The expansion of entry e (unit 0 and its sgpu_ix_units units) into out (sgpu_ix_xunits units, at most 7).
  * Another entry is copied. *err (can be NULL) gets the invalid vertex references. Returns the units. */
 unsigned sgpu_ix_expand(struct sgpu_entry *out, const struct sgpu_entry *e, const struct sgpu_vbank vb[SGPU_VB_BANKS],

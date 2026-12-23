@@ -20,6 +20,15 @@
 -- output register. The caller gives the address two clocks before the
 -- request on rd2_bank_i/rd2_word_i; the RAM read misses the writes of the
 -- three requests before, they are forwarded from registers (w, f2, f3).
+-- Validity with G_BRAM: each RAM word has a tag of 8 bits beside its values
+-- (with 8 x 8 bits exactly the 72 bits of a RAMB36). A word is valid if its
+-- tag is the number of the current line of its bank (gen); a clear only
+-- counts gen. So that an old tag never fits again after 256 clears, the
+-- clock after each clear (the write port is then free) gives one word of the
+-- bank an old tag, in turn: each word is written at least once in G_WORDS
+-- clears. This needs G_WORDS <= 240. A reset counts like a clear of both
+-- banks and must be active for three clocks or more. Without G_BRAM the
+-- validity is one flip flop for each word (present).
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -76,8 +85,16 @@ architecture rtl of sgpu_stencil_line is
   type ram_t is array (0 to 2*C_BANK_WORDS-1) of lanes_t;
   signal mem : ram_t;
   subtype vals_t is std_logic_vector(G_BITS*G_LANES-1 downto 0);
-  type vram_t is array (0 to 2*C_BANK_WORDS-1) of vals_t;
-  signal vmem : vram_t;
+  function f_tag(b : boolean) return natural is
+  begin
+    if b then return 8; end if;
+    return 0;
+  end function;
+  constant C_TAG : natural := f_tag(G_BRAM);
+  constant C_VALS : positive := G_BITS*G_LANES;
+  subtype vword_t is std_logic_vector(C_TAG+C_VALS-1 downto 0);
+  type vram_t is array (0 to 2*C_BANK_WORDS-1) of vword_t;
+  signal vmem : vram_t := (others => (others => '0'));
   -- distributed RAM: the read data of G_EARLY_READ is a fabric register (a
   -- block RAM without its output register would put its slow output into
   -- the read-modify-write); G_BRAM: block RAM with the output register
@@ -107,11 +124,14 @@ architecture rtl of sgpu_stencil_line is
   -- the validity of the read word and the default of its bank as registers (timing: the mux of present was the
   -- synchronous reset of all read registers, -0.7 ns); the read registers take the RAM word as it is
   signal rd_pres, rd_def : std_logic := '0';
-  -- G_BRAM: rd_pres in two clocks (timing: the 512:1 mux of present was -0.50 ns in an earlier build). prg has the 8 bits
-  -- of the group of raddr2. One clock later raddr selects one of them. The write and the clear of the clock
-  -- between them are in w_v, w_addr and clr_r, clr_bank_r.
-  signal prg : std_logic_vector(7 downto 0) := (others => '0');
-  signal clr_r, clr_bank_r : std_logic := '0';
+  -- G_BRAM: the number of the current line of each bank, the word that gets
+  -- an old tag next, and the banks that wait for this write
+  type gen_t is array (0 to 1) of unsigned(7 downto 0);
+  signal gen : gen_t := (others => to_unsigned(1, 8));
+  type scr_t is array (0 to 1) of unsigned(C_AW-1 downto 0);
+  signal scr_word : scr_t := (others => (others => '0'));
+  signal scr_pend : std_logic_vector(1 downto 0) := (others => '0');
+  signal rst_r : std_logic := '0';
   signal w_addr : natural range 0 to 2*C_BANK_WORDS-1 := 0;
   -- G_BITS > 1, G_EARLY_READ: the results for depth pass (w_p) and depth
   -- fail (w_f) and the depth result (d_r) of the request of the last clock;
@@ -119,7 +139,8 @@ architecture rtl of sgpu_stencil_line is
   -- the RAM two clocks early (raddr2, rd_q in the RAM, rd_vals its output
   -- register)
   signal res_p, res_f : vals_t;
-  signal w_p, w_f, f3_vals, rd_q : vals_t := (others => '0');
+  signal w_p, w_f, f3_vals : vals_t := (others => '0');
+  signal rd_q : vword_t := (others => '0');
   signal d_r : lanes_t := (others => '0');
   signal raddr2 : natural range 0 to 2*C_BANK_WORDS-1;
   signal f2_addr : natural range 0 to 2*C_BANK_WORDS-1 := 0;
@@ -143,6 +164,8 @@ architecture rtl of sgpu_stencil_line is
 begin
   assert not G_BRAM or (G_EARLY_READ and G_BITS > 1)
     report "G_BRAM requires G_EARLY_READ and G_BITS > 1" severity failure;
+  assert not G_BRAM or G_WORDS <= 240
+    report "G_BRAM requires G_WORDS <= 240 (tags of 8 bits)" severity failure;
   -- Clear only validity, so the actual stencil bits can infer distributed
   -- RAM rather than reset FFs. The address is don't-care without update.
   addr <= to_integer(unsigned'(bank_i & resize(word_i, C_AW)));
@@ -150,19 +173,25 @@ begin
   raddr2 <= to_integer(unsigned'(rd2_bank_i & resize(rd2_word_i, C_AW))) when G_BRAM else 0;
   early_g : if G_EARLY_READ generate
     process(clk_i)
+      variable f1, f2, f3, p : std_logic;
     begin
       if rising_edge(clk_i) then
-        if G_BRAM and C_AW >= 3 then
-          for i in prg'range loop
-            prg(i) <= present((raddr2 / 8) * 8 + i);
-          end loop;
-          clr_r      <= clear_i;
-          clr_bank_r <= clear_bank_i;
-          rd_pres <= (prg(raddr mod 8) or (w_v and to_sl(raddr = w_addr)))
-                     and not (clr_r and to_sl((raddr >= C_BANK_WORDS) = (clr_bank_r = '1')));
+        -- the source of the old value: at most one of fwd1_r (the newest), fwd2_r, fwd3_r and rd_pres is 1, thus the
+        -- values are an AND-OR of registers without a priority (timing round 2026-12-22)
+        f1 := update and to_sl(raddr = addr);
+        f2 := w_v and to_sl(raddr = w_addr);
+        -- G_BRAM: the request of f2 (two clocks before the request of raddr)
+        f3 := f2_fv and to_sl(raddr = f2_addr) and to_sl(G_BRAM);
+        if G_BRAM then
+          p := to_sl(unsigned(rd_q(rd_q'high downto rd_q'high-C_TAG+1))
+                     = gen(boolean'pos(rd_bank_i = '1')));
         else
-          rd_pres <= present(raddr);
+          p := present(raddr);
         end if;
+        fwd1_r  <= f1;
+        fwd2_r  <= f2 and not f1;
+        fwd3_r  <= f3 and not f2 and not f1;
+        rd_pres <= p and not f3 and not f2 and not f1;
         rd_def  <= default_bank(boolean'pos(rd_bank_i = '1'));
         if G_BITS = 1 then
           rd_bits <= mem(raddr);
@@ -172,9 +201,9 @@ begin
           if G_BRAM then
             -- read two clocks early, the RAM output register
             rd_q    <= vmem(raddr2);
-            rd_vals <= rd_q;
+            rd_vals <= rd_q(C_VALS-1 downto 0);
           else
-            rd_vals <= vmem(raddr);
+            rd_vals <= vmem(raddr)(C_VALS-1 downto 0);
           end if;
           w_p     <= res_p;
           w_f     <= res_f;
@@ -184,14 +213,10 @@ begin
         end if;
         w_v    <= update;
         w_addr <= addr;
-        fwd1_r <= update and to_sl(raddr = addr);
-        fwd2_r <= w_v and to_sl(raddr = w_addr);
-        -- G_BRAM: the request of f2 (two clocks before the request of
-        -- raddr); a clear of its bank ends its forward (its RAM word is then
-        -- not present)
+        -- G_BRAM: a clear of the bank of f2 ends its forward (its RAM word
+        -- is then not present)
         f2_addr <= w_addr;
         f2_fv   <= w_v and not (clear_i and to_sl((w_addr >= C_BANK_WORDS) = (clear_bank_i = '1')));
-        fwd3_r  <= f2_fv and to_sl(raddr = f2_addr) and to_sl(G_BRAM);
       end if;
     end process;
     -- n bits: the value of the write is the select of the registers by the
@@ -242,6 +267,17 @@ begin
   end generate one_g;
 
   n_g : if G_BITS > 1 generate
+    subtype code_t is std_logic_vector(2 downto 0);
+    constant C_KEEP   : code_t := "000";
+    constant C_INVERT : code_t := "001";
+    constant C_SET0   : code_t := "010";
+    constant C_SET1   : code_t := "011";
+    constant C_INC    : code_t := "100";
+    constant C_DEC    : code_t := "101";
+    type codes_t is array (0 to G_BITS-1) of code_t;
+    type code_arr_t is array (0 to 2) of codes_t;
+    signal code : code_arr_t;                        -- stencil fail, depth fail, pass
+    attribute keep of code : signal is "true";
     function f_test(fn : std_logic_vector(2 downto 0); r, v : unsigned) return std_logic is
       variable p : boolean;
     begin
@@ -272,71 +308,89 @@ begin
                       when (ref and vm) > (o and vm) else
                     f_test(state_i(26 downto 24), to_unsigned(0, 1), to_unsigned(0, 1));
     end generate praw_g;
-    old_vals <= w_vals when G_EARLY_READ and fwd1_r = '1' else
-                f2_vals when G_EARLY_READ and fwd2_r = '1' else
-                f3_vals when G_BRAM and fwd3_r = '1' else
-                rd_vals when G_EARLY_READ and rd_pres = '1' else
-                (others => '0') when G_EARLY_READ else
-                vmem(addr) when present(addr) = '1' else (others => '0');
+    old_vals <= (w_vals and (vals_t'range => fwd1_r)) or (f2_vals and (vals_t'range => fwd2_r)) or
+                (f3_vals and (vals_t'range => fwd3_r)) or (rd_vals and (vals_t'range => rd_pres)) when G_EARLY_READ else
+                vmem(addr)(C_VALS-1 downto 0) when present(addr) = '1' else (others => '0');
+    -- the operation and the write mask as a code for each bit, the same for all lanes (state_i is a register of the
+    -- span). A result is the old value with some bits inverted: a bit with SET0, SET1 (ZERO, REPLACE) inverts by its old
+    -- value, INC and DEC by the bits below. So a bit of a lane needs one LUT for each of the three operations
+    -- and no result multiplexer (area round 2026-12-22).
+    code_p : process(all)
+      variable ref, wm : unsigned(G_BITS-1 downto 0);
+    begin
+      ref := resize(unsigned(state_i(7 downto 0)), G_BITS);
+      wm  := resize(unsigned(state_i(23 downto 16)), G_BITS);
+      for j in 0 to 2 loop
+        for b in 0 to G_BITS-1 loop
+          code(j)(b) <= C_KEEP;
+          if wm(b) = '1' then
+            case state_i(29+3*j downto 27+3*j) is
+              when "001"  => code(j)(b) <= C_SET0;
+              when "010"  => code(j)(b) <= C_SET0(2 downto 1) & ref(b);
+              when "011"  => code(j)(b) <= C_INC;
+              when "100"  => code(j)(b) <= C_DEC;
+              when "101"  => code(j)(b) <= C_INVERT;
+              when others => null;
+            end case;
+          end if;
+        end loop;
+      end loop;
+    end process code_p;
+
     process(all)
       variable n, np, nf : vals_t;
       variable pass : lanes_t;
-      variable op : std_logic_vector(2 downto 0);
-      variable o, res : unsigned(G_BITS-1 downto 0);
-      variable ref, wm : unsigned(G_BITS-1 downto 0);
-      type cand_t is array (0 to 2) of unsigned(G_BITS-1 downto 0);
-      variable cand : cand_t;
-      variable cpass, czfail, cfail : unsigned(G_BITS-1 downto 0);
+      variable o, ti, td : unsigned(G_BITS-1 downto 0);
+      type inv_t is array (0 to 2) of unsigned(G_BITS-1 downto 0);
+      variable inv : inv_t;
+      variable en : std_logic;
+      variable ip, izf : unsigned(G_BITS-1 downto 0);
     begin
       n := old_vals;
       np := old_vals;
       nf := old_vals;
       pass := (others => '1');
-      ref := resize(unsigned(state_i(7 downto 0)), G_BITS);
-      wm := resize(unsigned(state_i(23 downto 16)), G_BITS);
       for lane in lanes_t'range loop
         o := unsigned(old_vals(G_BITS*lane+G_BITS-1 downto G_BITS*lane));
-        -- the three results (stencil fail, depth fail, pass) from the old
-        -- value and the write mask only; the late inputs (stencil test,
+        -- the bits that INCR and DECR invert (none at the maximum and at 0)
+        ti := (others => to_sl(o /= (o'range => '1')));
+        td := (others => to_sl(o /= 0));
+        for b in 1 to G_BITS-1 loop
+          ti(b) := ti(b) and to_sl(o(b-1 downto 0) = (b-1 downto 0 => '1'));
+          td(b) := td(b) and to_sl(o(b-1 downto 0) = 0);
+        end loop;
+        -- the inverted bits of the three results (stencil fail, depth fail,
+        -- pass) from the old value only; the late inputs (stencil test,
         -- depth result, lane mask) select in the last level
         for j in 0 to 2 loop
-          op := state_i(29+3*j downto 27+3*j);
-          case op is
-            when "001" => res := (others => '0');
-            when "010" => res := ref;
-            when "011" =>
-              res := o;
-              if o /= (o'range => '1') then res := o + 1; end if;   -- INCR saturates
-            when "100" =>
-              res := o;
-              if o /= 0 then res := o - 1; end if;                  -- DECR saturates
-            when "101" => res := not o;
-            when others => res := o;
-          end case;
-          cand(j) := (o and not wm) or (res and wm);
+          for b in 0 to G_BITS-1 loop
+            case code(j)(b) is
+              when C_INVERT => inv(j)(b) := '1';
+              when C_SET0   => inv(j)(b) := o(b);
+              when C_SET1   => inv(j)(b) := not o(b);
+              when C_INC    => inv(j)(b) := ti(b);
+              when C_DEC    => inv(j)(b) := td(b);
+              when others   => inv(j)(b) := '0';
+            end case;
+          end loop;
         end loop;
         -- the stencil test (the compare of the old value, praw) is the
         -- latest input: it selects between the two values for pass and
-        -- fail. The lane mask (late, from the texture) selects only in the
-        -- last level: without the test all candidates are the old value
-        --
-        cpass := cand(2);
-        czfail := cand(1);
-        cfail := cand(0);
+        -- fail. Without the test or outside of the lane mask nothing is inverted
+        ip := inv(2);
+        izf := inv(1);
         if praw(lane) = '0' then
-          cpass := cfail;
-          czfail := cfail;
+          ip := inv(0);
+          izf := inv(0);
         end if;
-        if control_i(9) = '1' and lane_mask_i(lane) = '1' then
+        en := control_i(9) and lane_mask_i(lane);
+        if en = '1' then
           pass(lane) := praw(lane);
-        else
-          cpass := o;
-          czfail := o;
         end if;
         -- the results for depth pass and depth fail; depth_pass_i selects
         -- last (with G_EARLY_READ in the next clock, from registers)
-        np(G_BITS*lane+G_BITS-1 downto G_BITS*lane) := std_logic_vector(cpass);
-        nf(G_BITS*lane+G_BITS-1 downto G_BITS*lane) := std_logic_vector(czfail);
+        np(G_BITS*lane+G_BITS-1 downto G_BITS*lane) := std_logic_vector(o xor (ip and (o'range => en)));
+        nf(G_BITS*lane+G_BITS-1 downto G_BITS*lane) := std_logic_vector(o xor (izf and (o'range => en)));
         if depth_pass_i(lane) = '1' then
           n(G_BITS*lane+G_BITS-1 downto G_BITS*lane) := np(G_BITS*lane+G_BITS-1 downto G_BITS*lane);
         else
@@ -371,6 +425,48 @@ begin
     end if;
   end process chk_p;
   -- synthesis translate_on
+  tag_g : if G_BRAM generate
+    process(clk_i)
+      variable p : std_logic_vector(1 downto 0);
+      variable a : natural range 0 to 2*C_BANK_WORDS-1;
+      variable t : unsigned(7 downto 0);
+      variable k : natural range 0 to 1;
+    begin
+      if rising_edge(clk_i) then
+        p := scr_pend;
+        k := boolean'pos(scr_pend(0) = '0');
+        -- one write port: the write of a request, else an old tag
+        if w_v = '1' then
+          a := w_addr;
+          t := gen(boolean'pos(w_addr >= C_BANK_WORDS));
+        else
+          a := to_integer(to_unsigned(k, 1) & scr_word(k));
+          t := gen(k) - 1;
+        end if;
+        if w_v = '1' or scr_pend /= "00" then
+          vmem(a) <= std_logic_vector(t) & w_vals;
+        end if;
+        if w_v = '0' and scr_pend /= "00" then
+          p(k) := '0';
+          if scr_word(k) = G_WORDS-1 then
+            scr_word(k) <= (others => '0');
+          else
+            scr_word(k) <= scr_word(k) + 1;
+          end if;
+        end if;
+        rst_r <= rst_i;
+        for b in 0 to 1 loop
+          if (rst_i = '1' and rst_r = '0')
+             or (rst_i = '0' and clear_i = '1' and (clear_bank_i = '1') = (b = 1)) then
+            gen(b) <= gen(b) + 1;
+            p(b) := '1';
+          end if;
+        end loop;
+        scr_pend <= p;
+      end if;
+    end process;
+  end generate tag_g;
+  present_g : if not G_BRAM generate
   process(clk_i)
   begin
     if rising_edge(clk_i) then
@@ -394,16 +490,17 @@ begin
           if G_BITS = 1 then
             mem(w_addr) <= w_bits;
           else
-            vmem(w_addr) <= w_vals;
+            vmem(w_addr)(C_VALS-1 downto 0) <= w_vals;
           end if;
         end if;
       elsif update = '1' then
         if G_BITS = 1 then
           mem(addr) <= next_bits;
         else
-          vmem(addr) <= next_vals;
+          vmem(addr)(C_VALS-1 downto 0) <= next_vals;
         end if;
       end if;
     end if;
   end process;
+  end generate present_g;
 end architecture;

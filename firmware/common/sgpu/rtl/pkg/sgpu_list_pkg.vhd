@@ -90,6 +90,10 @@ package sgpu_list_pkg is
   constant C_OP_ITRI : std_logic_vector(7 downto 0) := x"05";   -- G_HW_INDEX: indexed TRI (list sort)
   constant C_OP_IPOLY : std_logic_vector(7 downto 0) := x"06";  -- reserved (retired indexed POLY)
   constant C_OP_PTRI : std_logic_vector(7 downto 0) := x"07";   -- packed TRI (G_PACK_TRI)
+  -- G_PACK_FLAT, only between the transform unit, the list sort and the fetcher (the CPU does not write them):
+  -- PFLAT a short packed triangle, IFLAT an ITRI that becomes a PFLAT (the vertex bank bits are those of ITRI)
+  constant C_OP_PFLAT : std_logic_vector(7 downto 0) := x"08";
+  constant C_OP_IFLAT : std_logic_vector(7 downto 0) := x"0B";
   constant C_OP_CONT : std_logic_vector(7 downto 0) := x"FF";
 
   -- flags of format v3: bit numbers in word 0 of unit 0
@@ -125,10 +129,14 @@ package sgpu_list_pkg is
   function unit_count(u0 : std_logic_vector(C_UNIT_BITS-1 downto 0)) return positive;
   -- G_HW_INDEX (doc/ARCHITECTURE.md section 7.9): the units of an entry in
   -- the list sort: ITRI 1, others unit_count (thus IPOLY 1)
-  function ix_units(u0 : std_logic_vector(C_UNIT_BITS-1 downto 0)) return positive;
+  function flat_tag(w : std_logic_vector(31 downto 0); op : std_logic_vector(7 downto 0)) return boolean;
+  function flat_fits(x : signed; bits : positive) return boolean;
+  function flat_restore(a : std_logic_vector(15 downto 0); lo : std_logic_vector(9 downto 0)) return std_logic_vector;
+  function ix_units(u0 : std_logic_vector(C_UNIT_BITS-1 downto 0); flat : boolean := false) return positive;
   -- the units after the expansion: ITRI as TRI (3 + Z + 3 G), with pack as
   -- PTRI, others ix_units
-  function ix_xunits(u0 : std_logic_vector(C_UNIT_BITS-1 downto 0); pack : boolean := false) return positive;
+  function ix_xunits(u0 : std_logic_vector(C_UNIT_BITS-1 downto 0); pack : boolean := false;
+                     flat : boolean := false) return positive;
   -- a 28.4 coordinate of a PTRI: 18 bits, -131072 for a value outside
   -- -65536 .. 131071 (SGPU_TRI_VMIN .. SGPU_TRI_VMAX)
   function f_pk_coord(v : std_logic_vector(31 downto 0)) return std_logic_vector;
@@ -339,9 +347,32 @@ package body sgpu_list_pkg is
     return 1;
   end function unit_count;
 
-  function ix_units(u0 : std_logic_vector(C_UNIT_BITS-1 downto 0)) return positive is
+  function flat_tag(w : std_logic_vector(31 downto 0); op : std_logic_vector(7 downto 0)) return boolean is
   begin
-    if u0(31 downto 24) = C_OP_ITRI then
+    return w(31 downto 24) = op and w(C_F_Z) = '1' and w(C_F_G) = '0';
+  end function;
+
+  function flat_fits(x : signed; bits : positive) return boolean is
+    alias a : signed(x'length-1 downto 0) is x;
+    constant v : signed(x'length-1 downto bits-1) := a(x'length-1 downto bits-1);
+  begin
+    return (and v) = '1' or (or v) = '0';   -- the sign bits are equal
+  end function;
+
+  -- Unique coordinate with these low bits in [a-512, a+511].
+  function flat_restore(a : std_logic_vector(15 downto 0); lo : std_logic_vector(9 downto 0)) return std_logic_vector is
+    variable delta : signed(9 downto 0);
+  begin
+    delta := signed(unsigned(lo) - unsigned(a(9 downto 0)));
+    return std_logic_vector(resize(resize(signed(a), 18) + resize(delta, 18), 32));
+  end function;
+
+  function ix_units(u0 : std_logic_vector(C_UNIT_BITS-1 downto 0); flat : boolean := false) return positive is
+  begin
+    if flat and flat_tag(u0(31 downto 0), C_OP_PFLAT) then
+      return 2 + f_b2n(u0(C_F_R) = '1');
+    end if;
+    if u0(31 downto 24) = C_OP_ITRI or (flat and flat_tag(u0(31 downto 0), C_OP_IFLAT)) then
       -- the raster unit (SGPU_CAPS3_RASTER) with the flag C_F_R
       if u0(C_F_R) = '1' then
         return 2;
@@ -359,9 +390,13 @@ package body sgpu_list_pkg is
     return "10" & x"0000";
   end function f_pk_coord;
 
-  function ix_xunits(u0 : std_logic_vector(C_UNIT_BITS-1 downto 0); pack : boolean := false) return positive is
+  function ix_xunits(u0 : std_logic_vector(C_UNIT_BITS-1 downto 0); pack : boolean := false;
+                     flat : boolean := false) return positive is
     variable p : std_logic_vector(C_UNIT_BITS-1 downto 0) := u0;
   begin
+    if pack and flat and flat_tag(u0(31 downto 0), C_OP_IFLAT) then
+      return 2 + f_b2n(u0(C_F_R) = '1');
+    end if;
     if u0(31 downto 24) = C_OP_ITRI then
       if pack then
         p(31 downto 24) := C_OP_PTRI;
@@ -370,7 +405,7 @@ package body sgpu_list_pkg is
       end if;
       return unit_count(p);
     end if;
-    return ix_units(u0);
+    return ix_units(u0, flat);
   end function ix_xunits;
 
   function e_op(e : entry_t) return std_logic_vector is

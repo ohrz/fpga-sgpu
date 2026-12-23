@@ -14,6 +14,8 @@
 --   visible: valid_o = 1 means that q_o is the oldest word. rd_i removes it.
 --   wr_i with full_o = 1 and rd_i with valid_o = 0 have no effect.
 --   level_o is the number of words. clr_i removes all words.
+--   room_o = 1: level_o < G_DEPTH - 1 (a register, for timing: no compare
+--   after the level).
 --   The memory has no reset and an asynchronous read (LUT RAM).
 --   G_QREG = true: q_o is a register (the same value in each clock, the read
 --   address is the next head, a write into an empty FIFO goes directly into
@@ -43,7 +45,8 @@ entity sgpu_fifo is
     rd_i    : in  std_logic;
     valid_o : out std_logic;
     q_o     : out std_logic_vector(G_WIDTH-1 downto 0);
-    level_o : out natural range 0 to G_DEPTH
+    level_o : out natural range 0 to G_DEPTH;
+    room_o  : out std_logic
     );
 end entity sgpu_fifo;
 
@@ -54,6 +57,7 @@ architecture rtl of sgpu_fifo is
   signal wp    : natural range 0 to G_DEPTH-1 := 0;
   signal level : natural range 0 to G_DEPTH := 0;
   signal do_wr, do_rd : boolean;
+  signal room_r : std_logic := '1';       -- level < G_DEPTH - 1
   signal q_r   : std_logic_vector(G_WIDTH-1 downto 0) := (others => '0');
   signal v_r   : std_logic := '0';        -- G_QREG: level > 0 (a register)
 begin
@@ -73,8 +77,14 @@ begin
       end if;
       if do_wr and not do_rd then
         level <= level + 1;
+        if level + 1 >= G_DEPTH - 1 then
+          room_r <= '0';
+        end if;
       elsif do_rd and not do_wr then
         level <= level - 1;
+        if level - 1 < G_DEPTH - 1 then
+          room_r <= '1';
+        end if;
       end if;
       if G_QREG then
         -- the head of the next clock
@@ -95,11 +105,13 @@ begin
         rp    <= 0;
         wp    <= 0;
         level <= 0;
+        room_r <= '1';
         v_r   <= '0';
       end if;
     end if;
   end process proc;
 
+  room_o  <= room_r;
   q_o     <= q_r when G_QREG else mem(rp);
   valid_o <= v_r when G_QREG else
              '1' when level > 0 else '0';

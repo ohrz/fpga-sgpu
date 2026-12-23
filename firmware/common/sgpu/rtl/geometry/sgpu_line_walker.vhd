@@ -72,6 +72,28 @@
 --   the list fetcher can jump to the first entry of that line. The objects
 --   that the walker removes lose only the span of this line, because the
 --   array did not keep them before too. drop_o does not count them.
+--   late_skip_i = 1 adds a second condition: the walk has no spans (an aborted
+--   line after its abort, or a line that nobody shows), and the walker waits
+--   for the list fetcher or the setup. This wait is the reason that the
+--   lines after it have no overlay too. The new objects of the line that
+--   are not at the port at this time are lost, also for the lines below.
+--   Not in line 0: large objects start there.
+--
+--   G_STRIPS (needs G_SCISSOR and G_FOUR_LINES, write-back mode only): the
+--   upper two bits of the line number are the code of the strip: 0 the full
+--   width, 1 the first vertical strip of strip_w_i * 32 pixels, then 2 and 3
+--   in turn. The strips of a picture come
+--   one after the other, each as a frame of its own with the same list
+--   (frame_keep_o = 1 from the second strip: no list change). Each span is
+--   clipped to the strip. win_lo_o and win_hi_o go to the triangle setup,
+--   which drops the triangles that are outside of the strip. Thus the active
+--   list has only the objects of the strip.
+--
+--   late_o (G_STRIPS): lines that would be late in the direct mode, also when
+--   the lines have no deadline (write-back). A model of the four line queue:
+--   lag = max(lag - line_clks_i, 0) + clocks of the line, late if lag is 3
+--   lines or more, 0 at the start of a frame. The driver uses it to find out
+--   if the direct mode is possible again.
 --
 --   Line abort: a line event before done stops the spans of the line
 --   (f_flush_o, abort_o increments). When the fill unit is idle after the
@@ -151,7 +173,9 @@ entity sgpu_line_walker is
     G_TEXTURE : boolean := false;  -- D3: TRAP continuation bit 12 (textured span)
     G_LATE_LIMIT : boolean := false; -- limit_i objects while the walker is late (needs G_FOUR_LINES)
     G_LINE_SKIP : boolean := false; -- after a drop, no more new entries of the line (skip_o to the list fetcher)
-    G_LANE_HAZ : boolean := false  -- f_fmask_o (sgpu_fill_unit G_LANE_HAZ)
+    G_LANE_HAZ : boolean := false; -- f_fmask_o (sgpu_fill_unit G_LANE_HAZ)
+    G_FAST_CLEAR : boolean := false; -- f_full_o (sgpu_fill_unit G_FAST_CLEAR)
+    G_STRIPS   : boolean := false  -- ev_line_i has the strip in the upper two bits
     );
   port (
     clk_i        : in  std_logic;
@@ -201,8 +225,16 @@ entity sgpu_line_walker is
     f_stencil_o : out std_logic_vector(10 downto 0) := (others => '0');
     f_tex_o : out std_logic := '0';
     f_fmask_o : out std_logic_vector(G_FILL_W-1 downto 0);  -- G_LANE_HAZ: lanes of the span in its first word, else all
+    f_full_o  : out std_logic;       -- G_FAST_CLEAR: the span has all pixels of the line (of the strip)
     limit_i : in unsigned(15 downto 0) := (others => '0'); -- G_LATE_LIMIT: objects of a late line (0: no limit)
     skip_en_i   : in  std_logic := '0';              -- G_LINE_SKIP: 1 = use it
+    lim_off_i   : in  std_logic := '0';              -- G_LATE_LIMIT: 1 = no limit (no line is late)
+    late_skip_i : in  std_logic := '0';              -- G_LINE_SKIP: 1 = also in a walk without spans that waits
+    strip_w_i   : in  unsigned(5 downto 0) := (others => '0');  -- G_STRIPS: width of a strip in units of 32 pixels
+    line_clks_i : in  unsigned(12 downto 0) := (others => '0');  -- G_STRIPS: core clocks between two lines of the display
+    late_o      : out unsigned(15 downto 0);         -- G_STRIPS: late lines of the model
+    win_lo_o, win_hi_o : out unsigned(10 downto 0);   -- G_STRIPS: first pixel of the strip, first pixel behind it
+    frame_keep_o : out std_logic;                    -- G_STRIPS: with frame_o, no list change
     skip_o      : out std_logic;                     -- the entries of the lines before skip_next_o are not necessary
     skip_next_o : out unsigned(G_X_BITS-1 downto 0)
     );
@@ -327,10 +359,16 @@ architecture rtl of sgpu_line_walker is
   type requests_t is array (0 to 3) of request_t;
   signal requests : requests_t := (others => (line => (others => '0'), bank => "00", events_left => 0));
   signal request_count : natural range 0 to requests'length := 0;
+  -- G_FOUR_LINES: the line compares of the queue head, one clock before the start (timing). hd_v = 1: they are
+  -- valid. An event into an empty queue thus starts one clock later; a waiting request has no additional clock.
+  signal hd_v      : std_logic := '0';
+  signal hd_behind : boolean := false;   -- f_behind(requests(0).line, ...)
+  signal hd_newfr  : boolean := false;   -- requests(0) is in a new frame
   signal deadline : natural range 0 to 3 := 0;
   -- G_LATE_LIMIT: late state, a drop in this frame, the limit works in this walk, the array has limit_i objects
   signal late_r, full_r, lim_on, lim_full : std_logic := '0';
   signal skp_r    : std_logic := '0';                -- G_LINE_SKIP: remove the new entries (only in S_MERGE)
+  signal lsk_en   : std_logic := '0';                -- late_skip_i, not in line 0
   signal lim_en   : std_logic := '0';                -- limit_i > 0
   signal lim_last : unsigned(15 downto 0) := (others => '0'); -- limit_i - 1
 
@@ -357,7 +395,8 @@ architecture rtl of sgpu_line_walker is
   constant C_SPAN_BLEND : natural := C_SPAN_W + C_SPAN_X;
   constant C_SPAN_FM : natural := C_SPAN_BLEND + C_BLEND_BITS;
   constant C_FM : natural := G_FILL_W * f_b2n(G_LANE_HAZ and C_PL);
-  signal sf_d, sf_q : std_logic_vector(C_SPAN_FM+C_FM-1 downto 0);
+  constant C_SPAN_FC : natural := C_SPAN_FM + C_FM;
+  signal sf_d, sf_q : std_logic_vector(C_SPAN_FC+f_b2n(G_FAST_CLEAR)-1 downto 0);
   signal sf_level   : natural range 0 to G_SPAN_DEPTH;
 
   signal done_r    : std_logic := '0';
@@ -424,6 +463,26 @@ architecture rtl of sgpu_line_walker is
     return ln > nxt;
   end function f_behind;
 
+  -- the line number without the strip
+  constant C_LN : positive := G_X_BITS - 2 * f_b2n(G_STRIPS);
+  function f_ln (l : unsigned) return unsigned is
+  begin
+    return resize(l(C_LN-1 downto 0), G_X_BITS);
+  end function f_ln;
+
+  signal strip_r : unsigned(1 downto 0) := "00";
+  -- late_o
+  signal est     : std_logic_vector(1 to 3) := "000";
+  signal est_nf, est_f0 : std_logic := '0';          -- the line is the first one of a frame
+  signal est_t   : unsigned(15 downto 0) := (others => '0');
+  signal lag     : unsigned(16 downto 0) := (others => '0');
+  signal lag_d   : signed(17 downto 0) := (others => '0');
+  signal late_c  : unsigned(15 downto 0) := (others => '0');
+  signal keep_r  : std_logic := '0';
+  signal win_lo  : unsigned(10 downto 0) := (others => '0');
+  signal win_hi  : unsigned(10 downto 0) := to_unsigned(G_MAX_WIDTH, 11);
+  signal q_lo, q_hi : unsigned(10 downto 0) := (others => '0');   -- clip of the object and of the strip
+
   function f_b2sl (b : boolean) return std_logic is
   begin
     if b then
@@ -436,6 +495,8 @@ begin
 
   assert not G_LATE_LIMIT or G_FOUR_LINES
     report "sgpu_line_walker: G_LATE_LIMIT requires G_FOUR_LINES" severity failure;
+  assert not G_STRIPS or (G_FOUR_LINES and G_SCISSOR)
+    report "sgpu_line_walker: G_STRIPS requires G_FOUR_LINES and G_SCISSOR" severity failure;
 
   -----------------------------------------------------------------------------
   -- The two-entry prefetch buffer decouples the merge from the enables
@@ -826,10 +887,31 @@ begin
     n_went(C_OFF_CLIP+22 downto C_OFF_CLIP) <=
       n_entry_i(C_SLOT_S*C_UNIT_BITS+118 downto C_SLOT_S*C_UNIT_BITS+96)
       when n_rect = '0' and n_e0(C_F_S) = '1' else (others => '0');
-    lo <= unsigned(q_e(C_OFF_CLIP+10 downto C_OFF_CLIP))
-      when q_e(C_OFF_CLIP+22) = '1' else (others => '0');
-    hi <= unsigned(q_e(C_OFF_CLIP+21 downto C_OFF_CLIP+11))
-      when q_e(C_OFF_CLIP+22) = '1' else resize(lim_r, 11);
+    strip_g : if G_STRIPS generate
+      lo <= q_lo;
+      hi <= q_hi;
+      process(clk_i)
+        variable a, b : unsigned(10 downto 0);
+      begin
+        if rising_edge(clk_i) then
+          a := unsigned(p_next(C_OFF_CLIP+10 downto C_OFF_CLIP));
+          b := unsigned(p_next(C_OFF_CLIP+21 downto C_OFF_CLIP+11));
+          q_lo <= win_lo;
+          if p_next(C_OFF_CLIP+22) = '1' and a > win_lo then
+            q_lo <= a;
+          end if;
+          q_hi <= win_hi;
+          if p_next(C_OFF_CLIP+22) = '1' and (b < win_hi or strip_r = 0) then
+            q_hi <= b;
+          end if;
+        end if;
+      end process;
+    else generate
+      lo <= unsigned(q_e(C_OFF_CLIP+10 downto C_OFF_CLIP))
+        when q_e(C_OFF_CLIP+22) = '1' else (others => '0');
+      hi <= unsigned(q_e(C_OFF_CLIP+21 downto C_OFF_CLIP+11))
+        when q_e(C_OFF_CLIP+22) = '1' else resize(lim_r, 11);
+    end generate strip_g;
     q_emit <= '1' when q_yok = '1' and skip_r = '0' and q_s0 < q_s1 and lo < hi
                        and q_s1 > signed(resize(lo, C_XS_BITS))
                        and q_s0 < signed(resize(hi, C_XS_BITS)) else '0';
@@ -1032,6 +1114,28 @@ begin
     f_fmask_o <= (others => '1');
   end generate fm_g;
 
+  -- a span with all pixels of the line, computed one stage before the span FIFO (with planes)
+  full_g : if G_FAST_CLEAR generate
+    signal lo, hi, x0, x1 : unsigned(G_X_BITS-1 downto 0);
+    signal full, full_r   : std_logic := '0';
+  begin
+    lo   <= resize(win_lo, G_X_BITS) when G_STRIPS else (others => '0');
+    hi   <= resize(win_hi, G_X_BITS) when G_STRIPS else lim_r;
+    x0   <= fm_x0 when C_PL else w_x0;
+    x1   <= fm_x1 when C_PL else w_x1;
+    full <= '1' when x0 = lo and x1 = hi else '0';
+    process(clk_i)
+    begin
+      if rising_edge(clk_i) then
+        full_r <= full;
+      end if;
+    end process;
+    sf_d(C_SPAN_FC) <= full_r when C_PL else full;
+    f_full_o <= sf_q(C_SPAN_FC);
+  else generate
+    f_full_o <= '0';
+  end generate full_g;
+
   span_fifo : entity work.sgpu_fifo
     generic map (G_WIDTH => sf_d'length, G_DEPTH => G_SPAN_DEPTH, G_QREG => C_PL)
     port map (
@@ -1105,6 +1209,8 @@ begin
     variable finish  : boolean;
     variable catch   : boolean;
     variable newfr   : boolean;
+    variable strip   : unsigned(1 downto 0);
+    variable w_lo    : unsigned(10 downto 0);
   begin
     if rising_edge(clk_i) then
       done_r  <= '0';
@@ -1121,6 +1227,8 @@ begin
       finish  := false;
       catch   := false;
       newfr   := false;
+      strip   := "00";
+      est(1)  <= '0';
       next_r  <= last_r + 1;
 
       if state /= S_IDLE then
@@ -1194,9 +1302,12 @@ begin
           end if;
         end if;
       end if;
+      if G_LINE_SKIP and lsk_en = '1' and skip_r = '1' and b_wait = '1' then
+        skp_r <= '1';               -- (b_wait: S_MERGE, no merge_end)
+      end if;
       if G_LATE_LIMIT then
         lim_last <= limit_i - 1;
-        lim_en   <= '1' when limit_i /= 0 else '0';
+        lim_en   <= '1' when limit_i /= 0 and lim_off_i = '0' else '0';
       end if;
 
       case state is
@@ -1245,6 +1356,9 @@ begin
               if clks > max_r then
                 max_r <= clks;
               end if;
+              est(1) <= '1';
+              est_t  <= clks;
+              est_nf <= est_f0;
             end if;
             -- a pending line starts in S_IDLE (one clock later, short paths)
             finish := true;
@@ -1278,12 +1392,17 @@ begin
             end if;
           end if;
         end if;
-        if state = S_IDLE and queued > 0 and done_r = '0' and done_ready_i = '1' then
+        hd_v      <= f_b2sl(request_count > 0);
+        hd_behind <= f_behind(f_ln(requests(0).line), last_r, next_r);
+        hd_newfr  <= f_ln(requests(0).line) = 0 or f_ln(requests(0).line) < last_r;
+        if state = S_IDLE and hd_v = '1' and done_r = '0' and done_ready_i = '1' then
           start := true;
-          ln := todo(0).line;
+          hd_v  <= '0';             -- the head and last_r change; the next start comes many clocks later
+          ln := f_ln(todo(0).line);
+          strip := todo(0).line(G_X_BITS-1 downto G_X_BITS-2);
           bk := todo(0).bank(0);
           bk_hi := todo(0).bank(1);
-          if f_behind(todo(0).line, last_r, next_r) then
+          if hd_behind then
             catch := true;          -- the request stays in the queue
           else
             slack := todo(0).events_left;
@@ -1298,6 +1417,7 @@ begin
             todo(0 to 2) := todo(1 to 3);
             queued := queued - 1;
             abort_inc <= '1';
+            hd_v <= '0';            -- a new head
           end if;
           todo(queued) := (ev_line_i, ev_bank_hi_i & ev_bank_i, 3);
           queued := queued + 1;
@@ -1346,9 +1466,8 @@ begin
       -- the merge and the edge walk then see each line of the frame, as the list order needs it.
       -- newfr is the same for ln before and after the change (timing: before it).
       if G_FOUR_LINES then
-        -- Only the registered queue head can start. Compare its line in
-        -- parallel with the ready test, not after the start selection.
-        newfr := requests(0).line = 0 or requests(0).line < last_r;
+        -- only the registered queue head can start
+        newfr := hd_newfr;
       elsif start then
         newfr := ln = 0 or ln < last_r;
       end if;
@@ -1379,6 +1498,7 @@ begin
           skip_r <= '1';
         end if;
         last_r  <= ln;
+        lsk_en  <= late_skip_i and not f_b2sl(newfr);
         wr_cnt  <= 0;
         clks    <= to_unsigned(1, clks'length);
         state   <= S_START;
@@ -1389,6 +1509,25 @@ begin
         end if;
         if newfr then
           frame_r <= '1';           -- S_START clears the active list
+        end if;
+        if G_STRIPS then
+          strip_r <= strip;
+          est_f0  <= f_b2sl(newfr);
+          keep_r  <= strip(1);
+          if strip = 0 then
+            win_lo <= (others => '0');
+            win_hi <= to_unsigned(G_MAX_WIDTH, 11);
+            if width_i /= 0 and width_i < G_MAX_WIDTH then
+              win_hi <= resize(width_i, 11);
+            end if;
+          elsif newfr then
+            w_lo := (others => '0');
+            if strip /= 1 then
+              w_lo := win_hi;
+            end if;
+            win_lo <= w_lo;
+            win_hi <= w_lo + (strip_w_i & "00000");
+          end if;
         end if;
       end if;
 
@@ -1405,6 +1544,7 @@ begin
         cnt_a  <= 0;
         pend_v <= '0';
         request_count <= 0;
+        hd_v   <= '0';
         deadline <= 0;
         skip_r <= '0';
         p_v    <= '0';
@@ -1425,7 +1565,38 @@ begin
 
   frame_o      <= frame_r;
   done_o       <= done_r;
-  done_line_o  <= line_r;
+  late_g : if G_STRIPS generate
+    late_p : process(clk_i)
+      variable l3 : unsigned(16 downto 0);
+    begin
+      if rising_edge(clk_i) then
+        l3    := resize(line_clks_i, 17) + (resize(line_clks_i, 16) & '0');
+        lag_d <= signed('0' & lag) - signed(resize(line_clks_i, 18));
+        est(2 to 3) <= est(1 to 2);
+        if est(2) = '1' then
+          lag <= resize(est_t, 17);
+          if lag_d >= 0 and est_nf = '0' then
+            lag <= unsigned(lag_d(16 downto 0)) + est_t;
+          end if;
+        end if;
+        if est(3) = '1' and lag >= l3 and late_c /= x"FFFF" then
+          late_c <= late_c + 1;
+        end if;
+        if clear_i = '1' or rst_i = '1' then
+          late_c <= (others => '0');
+        end if;
+        if rst_i = '1' then
+          est(2 to 3) <= "00";
+        end if;
+      end if;
+    end process late_p;
+  end generate late_g;
+  late_o       <= late_c;
+
+  done_line_o  <= strip_r & line_r(G_X_BITS-3 downto 0) when G_STRIPS else line_r;
+  frame_keep_o <= keep_r;
+  win_lo_o     <= win_lo;
+  win_hi_o     <= win_hi;
   done_bank_o  <= bank_r;
   done_bank_hi_o <= bank_hi_r;
   abort_o      <= abort_r;

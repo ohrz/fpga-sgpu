@@ -63,6 +63,8 @@ use ieee.numeric_std.all;
 
 library work;
 use work.sgpu_xf_pkg.all;
+use work.sgpu_list_pkg.flat_fits;
+use work.sgpu_list_pkg.C_OP_IFLAT;
 
 entity sgpu_xf_fpass is
   generic (
@@ -72,7 +74,8 @@ entity sgpu_xf_fpass is
     G_ZFUNC       : boolean  := false;
     G_ALPHA_TEST  : boolean  := false;
     G_CLIPX       : boolean  := false;
-    G_FCHASE      : boolean  := false   -- the F-pass can start before the V-pass of its object is complete (vs_open_i)
+    G_FCHASE      : boolean  := false;  -- the F-pass can start before the V-pass of its object is complete (vs_open_i)
+    G_PACK_FLAT   : boolean  := false   -- IFLAT in place of ITRI for a small triangle with Z and one color
     );
   port (
     clk_i      : in  std_logic;
@@ -126,7 +129,10 @@ architecture rtl of sgpu_xf_fpass is
 
   constant CW : natural := 24;
   constant SW : natural := 1 + 18 + 18 + 16 + CW + CW;   -- valid, x, y, z, cf, cb
-  constant MW : natural := SW + 8*boolean'pos(G_VALPHA);
+  constant AW : natural := SW + 8*boolean'pos(G_VALPHA);
+  constant MW : natural := AW + boolean'pos(G_PACK_FLAT);
+  signal flat_ok : std_logic_vector(0 to 2) := (others => '0');
+  signal anchor_ok : boolean := false;
   type mem_t is array (0 to 2**G_VSTORE_LOG2-1) of std_logic_vector(MW-1 downto 0);
   signal mem   : mem_t;
   signal av_r  : std_logic_vector(0 to 2) := (others => '0');   -- G_FCHASE: vertex i of tri is complete
@@ -280,8 +286,13 @@ begin
   wd(2*CW-1 downto CW)       <= vs_cf_i;
   wd(CW-1 downto 0)          <= vs_cb_i;
   valpha_g : if G_VALPHA generate
-    wd(MW-1 downto SW) <= std_logic_vector(vs_alpha_i);
+    wd(AW-1 downto SW) <= std_logic_vector(vs_alpha_i);
   end generate valpha_g;
+  -- The local XY store truncates to 18 bits. Certify the full DDR
+  -- coordinates first. All possible anchor + delta values fit signed 17.
+  flat_g : if G_PACK_FLAT generate
+    wd(MW-1) <= '1' when flat_fits(signed(vs_x_i), 17) and flat_fits(signed(vs_y_i), 17) else '0';
+  end generate;
   triangle_alpha <= provoking_alpha when G_VALPHA and obj_i.valpha = '1' else obj_i.alpha;
 
   mem_p : process(clk_i)
@@ -628,6 +639,7 @@ begin
       end case;
       -- the vertex registers shift
       if cap /= "000" then
+        if G_PACK_FLAT then flat_ok <= flat_ok(1 to 2) & rq(MW-1); end if;
         for i in 0 to 1 loop
           vok(i) <= vok(i+1);
           vx(i)  <= vx(i+1);
@@ -644,7 +656,7 @@ begin
         vcb(2) <= rq(CW-1 downto 0);
       end if;
       if G_VALPHA and cap(2) = '1' then
-        provoking_alpha <= unsigned(rq(MW-1 downto MW-8));
+        provoking_alpha <= unsigned(rq(AW-1 downto AW-8));
       end if;
       cap_d <= cap;
       -- outcodes of the vertices 0 and 1
@@ -709,6 +721,7 @@ begin
       case c_st is
         when C_T5 =>
           -- the differences go into the determinant pipeline (det_p)
+          anchor_ok <= flat_ok = "111" and flat_fits(vx(0),16) and flat_fits(vy(0),16);
           dx1 <= resize(vx(1), 19) - resize(vx(0), 19);
           dy2 <= resize(vy(2), 19) - resize(vy(0), 19);
           dx2 <= resize(vx(2), 19) - resize(vx(0), 19);
@@ -836,6 +849,11 @@ begin
           fl(0) := obj_i.raster;           -- SGPU_F_R (bit 16): the raster unit follows (sgpu_xf_seq)
           a8 := f_xf_a(obj_i.am, triangle_alpha);
           it(31 downto 24)  <= x"05";
+          -- Reserve the exact output length before the histogram pass.
+          if G_PACK_FLAT and g = '0' and fl(1) = '1' and anchor_ok and
+             flat_fits(dx1,10) and flat_fits(dy1,10) and flat_fits(dx2,10) and flat_fits(dy2,10) then
+            it(31 downto 24) <= C_OP_IFLAT;
+          end if;
           it(23 downto 16)  <= fl;
           it(15 downto 13)  <= std_logic_vector(obj_i.bank);
           it(12 downto 0)   <= std_logic_vector(y0_c);

@@ -2,7 +2,14 @@ library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
-entity tb_sgpu_stencil_line is end entity;
+-- G_WORDS, G_USED, G_CLR, G_N, G_REQ: line size, number of words that are used, one clear in G_CLR clocks, number of
+-- clocks and requests (one in G_REQ clocks is a request, 0: 7 of 8). With many clears and few requests a word is read
+-- again after 256 clears and more: the tags of G_BRAM must not fit again.
+entity tb_sgpu_stencil_line is
+  generic (G_WORDS : positive := 4; G_USED : positive := 2; G_CLR : positive := 64;
+           G_N : positive := 4000; G_REQ : natural := 0;
+           G_SEED : natural := 1; G_OUT_DIR : string := ".");   -- G_OUT_DIR: not used
+end entity;
 architecture test of tb_sgpu_stencil_line is
   signal clk : std_logic := '0';
   signal done : boolean := false;
@@ -30,37 +37,37 @@ begin
       clear_value_i => '0', control_i => control, depth_pass_i => depth_pass,
       stencil_pass_o => stencil_pass);
   e_ref : entity work.sgpu_stencil_line
-    generic map (G_WORDS => 4, G_BITS => 8)
+    generic map (G_WORDS => G_WORDS, G_BITS => 8)
     port map (clk_i => clk, rst_i => rst, valid_i => e_valid, bank_i => e_bank, word_i => e_word,
       lane_mask_i => e_lanes, clear_i => e_clear, clear_bank_i => e_cbank, control_i => e_control,
       depth_pass_i => e_depth, stencil_pass_o => e_pass_ref, state_i => e_state);
   e_dut : entity work.sgpu_stencil_line
-    generic map (G_WORDS => 4, G_BITS => 8, G_EARLY_READ => true)
+    generic map (G_WORDS => G_WORDS, G_BITS => 8, G_EARLY_READ => true)
     port map (clk_i => clk, rst_i => rst, valid_i => e_valid, bank_i => e_bank, word_i => e_word,
       rd_bank_i => e_rbank, rd_word_i => resize(e_rword, 32),
       lane_mask_i => e_lanes, clear_i => e_clear, clear_bank_i => e_cbank, control_i => e_control,
       depth_pass_i => e_depth, stencil_pass_o => e_pass_dut, state_i => e_state);
   -- G_BRAM: block RAM read two clocks early (address of the request i+2)
   e_bram : entity work.sgpu_stencil_line
-    generic map (G_WORDS => 4, G_BITS => 8, G_EARLY_READ => true, G_BRAM => true)
+    generic map (G_WORDS => G_WORDS, G_BITS => 8, G_EARLY_READ => true, G_BRAM => true)
     port map (clk_i => clk, rst_i => rst, valid_i => e_valid, bank_i => e_bank, word_i => e_word,
       rd_bank_i => e_rbank, rd_word_i => resize(e_rword, 32),
       rd2_bank_i => e_rbank2, rd2_word_i => resize(e_rword2, 32),
       lane_mask_i => e_lanes, clear_i => e_clear, clear_bank_i => e_cbank, control_i => e_control,
       depth_pass_i => e_depth, stencil_pass_o => e_pass_bram, state_i => e_state);
   e1_ref : entity work.sgpu_stencil_line
-    generic map (G_WORDS => 4)
+    generic map (G_WORDS => G_WORDS)
     port map (clk_i => clk, rst_i => rst, valid_i => e_valid, bank_i => e_bank, word_i => e_word,
       lane_mask_i => e_lanes, clear_i => e_clear, clear_bank_i => e_cbank, control_i => e1_control,
       depth_pass_i => e_depth, stencil_pass_o => e1_pass_ref);
   e1_dut : entity work.sgpu_stencil_line
-    generic map (G_WORDS => 4, G_EARLY_READ => true)
+    generic map (G_WORDS => G_WORDS, G_EARLY_READ => true)
     port map (clk_i => clk, rst_i => rst, valid_i => e_valid, bank_i => e_bank, word_i => e_word,
       rd_bank_i => e_rbank, rd_word_i => resize(e_rword, 32),
       lane_mask_i => e_lanes, clear_i => e_clear, clear_bank_i => e_cbank, control_i => e1_control,
       depth_pass_i => e_depth, stencil_pass_o => e1_pass_dut);
   early_p : process
-    constant N : natural := 4000;
+    constant N : natural := G_N;
     type req_t is record
       v, b, clr : std_logic;
       w : unsigned(7 downto 0);
@@ -69,7 +76,7 @@ begin
     end record;
     type reqs_t is array (0 to N+1) of req_t;
     variable q : reqs_t;
-    variable lfsr : unsigned(31 downto 0) := x"1D872B41";
+    variable lfsr : unsigned(31 downto 0) := x"1D872B41" xor to_unsigned(G_SEED, 32);
     variable fwd : natural := 0;
     impure function rnd(n : natural) return natural is
     begin
@@ -84,7 +91,7 @@ begin
       q(i).clr := '0';
       q(i).b := '0';
       if rnd(4) = 0 then q(i).b := '1'; end if;
-      q(i).w := to_unsigned(rnd(2), 8);               -- two words: many repeats
+      q(i).w := to_unsigned(rnd(G_USED), 8);          -- two words: many repeats
       q(i).lanes := std_logic_vector(to_unsigned(rnd(256), 8));
       q(i).depth := std_logic_vector(to_unsigned(rnd(256), 8));
       -- ops 0 .. 5 (KEEP .. INVERT), mostly INCR and DECR; function, masks, reference
@@ -99,8 +106,9 @@ begin
       if rnd(4) = 0 then q(i).st(15 downto 8) := std_logic_vector(to_unsigned(rnd(256), 8)); end if;
       q(i).st(7 downto 0) := std_logic_vector(to_unsigned(rnd(8), 8));
       if rnd(8) = 0 then q(i).v := '0'; end if;
+      if G_REQ > 0 and rnd(maximum(G_REQ, 1)) /= 0 then q(i).v := '0'; end if;
       -- a clear only when idle: no request in its clock and the next
-      if i >= 1 and i < N and rnd(64) = 0 then
+      if i >= 1 and i < N and rnd(G_CLR) = 0 then
         q(i).v := '0'; q(i).clr := '1';
       end if;
       if i >= 1 and q(i-1).clr = '1' then q(i).v := '0'; end if;

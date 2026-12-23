@@ -55,7 +55,8 @@ entity tb_sgpu_list_sort is
     G_VC_LINES : positive := 512;
     G_LQ      : positive := 16;
     G_FILLS   : positive := 8;
-    G_REGION  : natural  := 0       -- words of each memory region (0: 40960, with G_INDEX 163840)
+    G_REGION  : natural  := 0;      -- words of each memory region (0: 40960, with G_INDEX 163840)
+    G_PACK_FLAT : boolean := false
     );
 end entity tb_sgpu_list_sort;
 
@@ -154,7 +155,7 @@ begin
     generic map (G_ADDR_W => 32, G_LINES => G_LINES, G_BURST => 16, G_MAX_OUT => 4, G_FIFO => 64,
                  G_INDEX => G_INDEX, G_VC_LINES => G_VC_LINES,
                  G_BOUND_OUTPUT => G_BOUND_OUTPUT,
-                 G_LQ => G_LQ, G_FILLS => G_FILLS, G_PACK_TRI => G_PACK_TRI)
+                 G_LQ => G_LQ, G_FILLS => G_FILLS, G_PACK_TRI => G_PACK_TRI, G_PACK_FLAT => G_PACK_FLAT)
     port map (
       clk_i => clk, rst_i => rst,
       start_i => start, src_i => src, dst_i => dst, tmp_i => tmp, len_i => len,
@@ -581,7 +582,7 @@ begin
             u0(32*k+31 downto 32*k) := std_logic_vector(to_signed(expw(4 * ln_u + k), 32)) xor x"80000000";
           end loop;
           exit when u0(31 downto 24) = C_OP_END or to_integer(unsigned(u0(C_COORD_BITS-1 downto 0))) >= y;
-          ln_u := ln_u + ix_units(u0);
+          ln_u := ln_u + ix_units(u0, G_PACK_FLAT);
         end loop;
         assert lt(y) = ln_u
           report "case " & integer'image(c) & ": line table, line " & integer'image(y) & ": " & integer'image(lt(y))

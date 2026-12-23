@@ -69,6 +69,7 @@ The image with Ubuntu:
   **Change the password before you connect the board to an open network**, or set `ROOTFS_PASSWORD` for the build.
 - For SSH as `root` with a key, copy the public key to the file `authorized_keys` on the FAT partition.
 - Start a scene: `sudo hdmi-mode start` (Zybo) or `sudo dp-live start` (KR260) or `sudo adv7511 start` (RK7100), then `sudo sgpu_gltest -m space -l 3 -i`. `sgpu_gltest -L` lists the scenes.
+- Measure the peak rates (fill rate, triangles, lights): `sudo sgpu_perf`. Give the core clock with `-c <MHz>` if it is not 150 MHz. Results of the Zybo Z7-20: [PERFORMANCE.md](PERFORMANCE.md).
 
 ## Tests
 

@@ -175,9 +175,13 @@ endef
 
 $(eval $(call DEFINE_SIM_TARGET,lb-ram,default,tb_sgpu_lb_ram,,tb_sgpu_lb_ram.ghw))
 $(eval $(call DEFINE_SIM_TARGET,blend,default,tb_sgpu_blend,,tb_sgpu_blend.ghw))
+$(eval $(call DEFINE_SIM_TARGET,blend-factors,default,tb_sgpu_blend_factors,,))
 $(eval $(call DEFINE_SIM_TARGET,fill-unit,default,tb_sgpu_fill_unit,,tb_sgpu_fill_unit.ghw))
 $(eval $(call DEFINE_SIM_TARGET,stencil-line,default,tb_sgpu_stencil_line,,))
 $(eval $(call DEFINE_SIM_TARGET,pattern-eq,default,tb_sgpu_pattern_eq,,))
+# shared read port of the list fetcher and the transform unit: one open burst of the unit, and the limit that changes (G_XF_B_DYN)
+$(eval $(call DEFINE_SIM_TARGET,rd-share,default,tb_sgpu_axi_rd_share,,))
+$(eval $(call DEFINE_SIM_TARGET,rd-share-dyn,dyn,tb_sgpu_axi_rd_share,-gG_B_OPEN=4 -gG_B_DYN=true -gG_OPEN_LOG2=3,))
 $(eval $(call DEFINE_SIM_TARGET,s01,small,tb_sgpu_s01,-gG_FORMAT=0,tb_sgpu_s01.ghw))
 $(eval $(call DEFINE_SIM_TARGET,s01-720p,720p,tb_sgpu_s01,-gG_FORMAT=1,))
 
@@ -483,7 +487,10 @@ m5-720p: run-s03-m5-tri-720p
 SIM_UNIT_TARGETS := \
 	sim-lb-ram \
 	sim-blend \
+	sim-blend-factors \
 	sim-fill-unit \
+	sim-rd-share \
+	sim-rd-share-dyn \
 	sim-walker \
 	sim-walker-s07 \
 	sim-fetch \
@@ -759,6 +766,68 @@ $(eval $(call DEFINE_XF_LIGHT_SEQ,xf-light-reset-pipe,xf-light-two-side,-gG_LPIP
 $(eval $(call DEFINE_XF_LIGHT_SEQ,xf-light-reset-fast,xf-light-two-side,-gG_LPIPE=true -gG_LFAST=true -gG_RST_PCT=100 -gG_RST_WAIT=0 -gG_RST_LEN=1))
 $(eval $(call DEFINE_XF_LIGHT_SEQ,xf-light-reset-fast5,xf-light,-gG_LPIPE=true -gG_LFAST=true -gG_RST_PCT=100 -gG_RST_WAIT=0 -gG_RST_LEN=5))
 
+# units of the area round 2026-12-22: counter bank, SRT dividers of the setup and of the light unit
+$(eval $(call DEFINE_SIM_TARGET,cnt-bank,default,tb_sgpu_cnt_bank,,))
+$(eval $(call DEFINE_SIM_TARGET,div-srt,default,tb_sgpu_div_srt,,))
+$(eval $(call DEFINE_SIM_TARGET,xf-recip,default,tb_sgpu_xf_recip,,))
 XF_TESTS := axil-xf-done xf-light-eye xf-light-seq xf-light-reset-pipe xf-light-reset-fast xf-light-reset-fast5
+XF_TESTS += cnt-bank div-srt xf-recip
 SIM_UNIT_TARGETS += $(addprefix sim-,$(XF_TESTS))
 test-unit: $(addprefix run-,$(XF_TESTS))
+
+# transform unit with the options of the Zybo and G_WMERGE (write bursts of up to 64 bytes): jobs with all features and
+# copies. xf-seq-wmerge: AWREADY low for 512 of 1024 clocks; xf-seq-wmerge-reset: a reset in the middle of most jobs
+$(DATA_DIR)/xf-job.txt: $(XF_HWVEC)
+	$(XF_HWVEC) -m job -n 200 -s 21 -t 1 -S 11 -f 0 -A 1 -Z 1 -T 1 -C 1 -E 1 -F 1 -X 1 -G 1 -Q 1 -O 1 -Y 1 $@
+XF_SEQ_ALL := $(foreach g,VPIPE LPIPE LFAST LTAIL LQUEUE LAHEAD FCHASE DPIPE VALPHA ZFUNC ALPHA_TEST CLIP LIGHT_SPEC \
+	LIGHT_FULL RASTER FOG FOG_EXP POFS COPY WMERGE,-gG_$(g)=true) -gG_VSTORE_LOG2=11
+# $(1) test name, $(2) more generics
+define DEFINE_XF_SEQ
+$(call DEFINE_SIM_TARGET,$(1),xf-job,tb_sgpu_xf_seq,-gG_VEC=$(DATA_DIR)/xf-job.txt $(XF_SEQ_ALL) $(2),)
+sim-$(1) run-$(1): $(DATA_DIR)/xf-job.txt
+endef
+$(eval $(call DEFINE_XF_SEQ,xf-seq-wmerge,-gG_STALL=1 -gG_GAP=30))
+$(eval $(call DEFINE_XF_SEQ,xf-seq-wmerge-reset,-gG_RST_PCT=80 -gG_GAP=40))
+XF_SEQ_TESTS := xf-seq-wmerge xf-seq-wmerge-reset
+SIM_UNIT_TARGETS += $(addprefix sim-,$(XF_SEQ_TESTS))
+test-unit: $(addprefix run-,$(XF_SEQ_TESTS))
+
+# write-back at overload (G_WRITE_BACK): write-back with strips and lines that do not fit, write-back-fit without both
+$(eval $(call DEFINE_LIST,s03-192x24,s03,192,24))
+$(eval $(call DEFINE_TRI_LIST,zg07s-192x24,zg07,192,24,s))
+$(eval $(call DEFINE_REF_CAPS,s03-192x24,192,24,7))
+$(eval $(call DEFINE_REF_CAPS,zg07s-192x24,192,24,7))
+# $(1) test name, $(2) width, $(3) more generics
+define DEFINE_WRITE_BACK
+$(call DEFINE_SIM_TARGET,$(1),$(2)x24,tb_sgpu_write_back,-gG_WIDTH=$(2) -gG_LIST_A=$(DATA_DIR)/s03-$(2)x24.hex -gG_REF_A=$(DATA_DIR)/s03-$(2)x24_c7_ovl.hex -gG_LIST_B=$(DATA_DIR)/zg07s-$(2)x24.hex -gG_REF_B=$(DATA_DIR)/zg07s-$(2)x24_c7_ovl.hex $(3),)
+sim-$(1) run-$(1): $(addprefix $(DATA_DIR)/,s03-$(2)x24_c7_ovl.hex zg07s-$(2)x24_c7_ovl.hex)
+endef
+$(eval $(call DEFINE_WRITE_BACK,write-back,192,-gG_STRIPS=true -gG_OVERLOAD=true))
+$(eval $(call DEFINE_WRITE_BACK,write-back-fit,64,))
+SIM_UNIT_TARGETS += sim-write-back sim-write-back-fit
+test-unit: run-write-back run-write-back-fit
+
+# G_FAST_CLEAR: lists with 15 kinds of first objects of a line (case clear), a line that does not fit (clearab), the
+# fill unit with random spans, write-back with strips and lines that do not fit
+$(foreach w,64 192,$(eval $(call DEFINE_LIST,clear-$(w)x24,clear,$(w),24)))
+$(foreach w,64 192,$(eval $(call DEFINE_LIST,clear2-$(w)x24,clear2,$(w),24)))
+$(eval $(call DEFINE_LIST,clearab-64x24,clearab,64,24))
+$(foreach w,64 192,$(eval $(call DEFINE_REF_CAPS,clear-$(w)x24,$(w),24,0x1027)))
+$(foreach w,64 192,$(eval $(call DEFINE_REF_CAPS,clear2-$(w)x24,$(w),24,0x1027)))
+CLEAR_LISTS = -gG_LIST_A=$(DATA_DIR)/clear-$(1).hex -gG_REF_A=$(DATA_DIR)/clear-$(1)_c0x1027_ovl.hex \
+	-gG_LIST_B=$(DATA_DIR)/clear2-$(1).hex -gG_REF_B=$(DATA_DIR)/clear2-$(1)_c0x1027_ovl.hex -gG_FAST_CLEAR=true
+$(eval $(call DEFINE_SIM_TARGET,s03-clear,2,tb_sgpu_s03,-gG_FORMAT=2 $(call CLEAR_LISTS,64x24) $(S03_RASTER_ALL),))
+$(eval $(call DEFINE_SIM_TARGET,s03-clear-abort,2,tb_sgpu_s03,-gG_FORMAT=2 -gG_LIST_A=$(DATA_DIR)/clearab-64x24.hex \
+	-gG_REF_A=$(DATA_DIR)/clearab-64x24_ovl.hex -gG_LIST_B=$(DATA_DIR)/clearab-64x24.hex \
+	-gG_REF_B=$(DATA_DIR)/clearab-64x24_ovl.hex -gG_CHECK_LIST_A_ONLY=true -gG_ABORT_A=true -gG_FAST_MEM=true \
+	-gG_FAST_CLEAR=true $(S03_RASTER_ALL),))
+$(eval $(call DEFINE_SIM_TARGET,fill-rand-clear,default,tb_sgpu_fill_unit_rand,-gG_FAST_CLEAR=true -gG_BLEND_FULL=true \
+	-gG_STENCIL_BITS=8 -gG_LANE_HAZ=1 -gG_FLUSH=true,))
+$(eval $(call DEFINE_SIM_TARGET,write-back-clear,192x24,tb_sgpu_write_back,-gG_WIDTH=192 $(call CLEAR_LISTS,192x24) \
+	-gG_STRIPS=true -gG_OVERLOAD=true,))
+sim-s03-clear run-s03-clear: $(foreach l,clear clear2,$(DATA_DIR)/$(l)-64x24_c0x1027_ovl.hex)
+sim-s03-clear-abort run-s03-clear-abort: $(DATA_DIR)/clearab-64x24_ovl.hex
+sim-write-back-clear run-write-back-clear: $(foreach l,clear clear2,$(DATA_DIR)/$(l)-192x24_c0x1027_ovl.hex)
+CLEAR_TESTS := s03-clear s03-clear-abort fill-rand-clear write-back-clear
+SIM_UNIT_TARGETS += $(addprefix sim-,$(CLEAR_TESTS))
+test-unit: $(addprefix run-,$(CLEAR_TESTS))

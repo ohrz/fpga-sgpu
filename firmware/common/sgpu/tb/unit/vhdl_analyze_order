@@ -1,4 +1,6 @@
 # Analysis order of tb/unit. One VHDL file per line, relative to this directory.
+lib/tb_sgpu_cnt_bank.vhd
+lib/tb_sgpu_div_srt.vhd
 linebuf/tb_sgpu_lb_ram.vhd
 pixel/tb_sgpu_blend.vhd
 video/tb_sgpu_hud_overlay.vhd
@@ -21,6 +23,7 @@ xform/tb_sgpu_xf_pow.vhd
 xform/tb_sgpu_xf_norm.vhd
 xform/tb_sgpu_xf_light_terms.vhd
 xform/tb_sgpu_xf_vpass.vhd
+xform/tb_sgpu_xf_recip.vhd
 xform/tb_sgpu_xf_seq.vhd
 xform/tb_sgpu_xf_light_eye.vhd
 xform/tb_sgpu_xf_light_seq.vhd

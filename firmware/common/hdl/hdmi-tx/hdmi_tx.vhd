@@ -369,7 +369,7 @@ begin
     s0 <= ctrl_token(sync);
     s1 <= ctrl_token("00");
     s2 <= ctrl_token("00");
-    if vp_act = '1' then
+    if G_HDMI and vp_act = '1' then
       if vcnt < 8 then
         s1 <= ctrl_token("01");                      -- CTL0 = 1
       else

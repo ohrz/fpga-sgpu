@@ -80,6 +80,11 @@ int main(int argc, char **argv)
             b = 65536;
         if (i % 13 == 0)
             c = (int64_t)(rnd() % 100000) + 1;
+        if (i % 3 == 0) {   /* the product is near a multiple of c, or near a half of it */
+            c = (int64_t)(rnd() >> (2 + rnd() % 62)) + 3;
+            b = (int64_t)(rnd() >> (15 + rnd() % 49));
+            a = (rnd() & 1 ? c : c / 2) + (int64_t)(rnd() % 5) - 2;
+        }
         if (sgpu_xf_muldiv(a, b, c) != ref_muldiv(a, b, c) && bad++ < 5)
             printf("muldiv %lld %lld %lld\n", (long long)a, (long long)b, (long long)c);
     }

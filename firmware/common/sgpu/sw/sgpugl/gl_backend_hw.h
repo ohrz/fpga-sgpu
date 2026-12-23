@@ -55,6 +55,7 @@ struct sgl_xf_frame {
     size_t ndesc, cap_desc;   /* slots of SGPU_XF_DESC_WORDS words: a descriptor with an EXT block has two */
     size_t last_desc;         /* the slot of the last descriptor */
     size_t clip_tris;         /* triangles of the draw calls with SGPU_XF_D2_CLIP: the records of the clip list at most */
+    int hidden;               /* a descriptor has records that no triangle of it uses (clusters): they can be behind the eye */
     int clip_mode;            /* a draw call whose box needs the clip: 1 the unit draws it with the clip list, 0 reason CLIP */
     uint8_t *data;            /* vertex records and indices */
     size_t nbytes, cap_data;
@@ -74,6 +75,7 @@ struct sgl_xf_frame {
         struct { uint32_t n, lo, hi; } *p;
     } parts[SGL_XF_PARTS_N];
     size_t idx_end;           /* the end of the last of them in data */
+    uint32_t idx_bus;         /* the indices of the next descriptor are here in rec_mem, or 0 (mesh_draw) */
     uint32_t bank;            /* OUT16 records in all banks (the next record) */
     unsigned nb;              /* the current bank: number 0 .. SGPU_VB_BANKS - 1 */
     uint32_t b0[SGPU_VB_BANKS], b1[SGPU_VB_BANKS];   /* its first record and the end (a multiple of 4 starts a bank) */
@@ -118,6 +120,13 @@ struct sgl_xf_frame {
     const struct sgl_xf_call *whole;   /* the draw call of sgl_xf_draw (not a part of it) */
     int whole_box;                /* 1: its box (16.16), set by xf_draw_one if it was drawn as one part */
     int32_t whole_lo[3], whole_hi[3];
+    struct sgl_xf_box {           /* the box test of sgl_xf_outside: the same draw call does not make it again */
+        double c[4];              /* X, Y, Z, W of the center, in the units of sgpu_xf_matrix */
+        double a[4][3];           /* their gradients (the matrix / 2^16) */
+        double e[3];              /* the half size of the box */
+    } obox;
+    int obox_ok, obox_class;
+    int32_t obox_lo[3], obox_hi[3];
     /* words 0, 2 and 63 of the last descriptor that sgpu_xf_desc_unpack accepted (chk_ok): the check of a descriptor
      * with the same words is the check of its size and index alignment (xf_desc) */
     uint32_t chk_key[3];

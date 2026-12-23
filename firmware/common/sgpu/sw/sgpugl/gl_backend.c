@@ -179,7 +179,8 @@ static int ref_submit(struct sgl_backend *b, const struct sgl_frame *f, struct s
     sgpu_ref_set_texture_a4(ref_tex_a4);
     sgpu_ref_set_pattern(!!(b->raster_caps3 & SGPU_CAPS3_PATTERN));
     sgpu_ref_set_stencil_table(ref_stab_bits > 1 ? ref_stab : NULL, ref_stab_bits);   /* the loaded texture (glReadPixels sets its own) */
-    if (sgpu_ref_render_caps(p->sorted, n, p->W, p->H, p->ovl, p->caps & SGPU_CAPS_ALL) < 0)
+    const uint32_t pack = b->raster_caps3 & SGPU_CAPS3_PACK_TRI ? SGPU_CAPS_PACK_TRI : 0u;
+    if (sgpu_ref_render_caps(p->sorted, n, p->W, p->H, p->ovl, (p->caps & SGPU_CAPS_ALL) | pack) < 0)
         return -1;
     st->crc_out = sgl_crc_rgb(p->ovl, p->W, p->H);
     if (*p->out) {

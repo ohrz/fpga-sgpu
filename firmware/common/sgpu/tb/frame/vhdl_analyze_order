@@ -3,3 +3,4 @@ tb_sgpu_s01.vhd
 tb_sgpu_s03.vhd
 tb_sgpu_sort_sys.vhd
 tb_sgpu_xf_sys.vhd
+tb_sgpu_write_back.vhd

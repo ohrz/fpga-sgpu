@@ -28,11 +28,11 @@ help::
 	@echo '  boards: $(SUPPORTED_PLATFORMS)'
 
 build:
-	G=$(SGPU_CROSS_COMPILE)gcc ARM_CPU="$(SGPU_ARM_CPU)" OUT=$(abspath $(SGPU_OUT)) STATIC=1 firmware/common/sgpu/sw/build.sh $(if $(filter arm64,$(KERNEL_ARCH)),arm64,arm) lib gltest
+	G=$(SGPU_CROSS_COMPILE)gcc ARM_CPU="$(SGPU_ARM_CPU)" OUT=$(abspath $(SGPU_OUT)) STATIC=1 firmware/common/sgpu/sw/build.sh $(if $(filter arm64,$(KERNEL_ARCH)),arm64,arm) lib gltest perf
 	for f in $(SGPU_BOARD_PROGRAMS); do $(SGPU_CROSS_COMPILE)gcc -O2 -Wall -Wextra $(SGPU_ARM_CPU) -static		\
 		firmware/targets/$(PLATFORM)/$$f -o $(SGPU_OUT)/$$(basename $$f .c) || exit 1; done
 	mkdir -p $(SGPU_OUT)/bin
-	for f in sgpu_gltest $(basename $(notdir $(SGPU_BOARD_PROGRAMS))); do	\
+	for f in sgpu_gltest sgpu_perf $(basename $(notdir $(SGPU_BOARD_PROGRAMS))); do	\
 		$(SGPU_CROSS_COMPILE)strip -o $(SGPU_OUT)/bin/$$f $(SGPU_OUT)/$$f || exit 1; done
 
 package: build
